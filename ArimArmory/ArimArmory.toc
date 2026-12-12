@@ -1,0 +1,13 @@
+## Interface: 30300
+## Title: Arim Armory
+## Notes: Планировщик экипировки: любые вещи, чары и камни (и черные бриллианты) в любой слот, таланты, баффы, наборы и сравнение характеристик.
+## Author: Arim
+## Version: 1.7.6
+## SavedVariables: ArimArmoryDB
+## SavedVariablesPerCharacter: ArimArmoryCharDB
+Core.lua
+Wish.lua
+Styles.lua
+Share.lua
+ArimMinimap.lua
+Boot.lua

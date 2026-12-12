@@ -1,0 +1,21 @@
+## Interface: 30300
+## Title: Arim Armory Database
+## Notes: Базы и окно Arim Armory (вещи, чары, камни, комплекты, таланты, расчеты). Загружается само при первом открытии окна.
+## Author: Arim
+## Version: 1.7.6
+## Dependencies: ArimArmory
+## LoadOnDemand: 1
+Data.lua
+Items.lua
+Racials.lua
+Gear.lua
+Stats.lua
+Buffs.lua
+Talents.lua
+Presets.lua
+UI.lua
+Side.lua
+Compare.lua
+Picker.lua
+TalentView.lua
+Extras.lua

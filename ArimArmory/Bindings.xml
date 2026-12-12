@@ -1,0 +1,5 @@
+<Bindings>
+	<Binding name="ARIMARMORY_TOGGLE" header="ARIMARMORY">
+		if ArimArmory and ArimArmory.toggle then ArimArmory.toggle() end
+	</Binding>
+</Bindings>
