@@ -51,6 +51,8 @@ function presets.create(plan, name)
     local s = {id = cdb.seq, name = presets.uniqueName(name or plan.name), gear = gear.copy(plan.gear),
         talents = talents.copy(plan.talents), t = time(), foreign = plan.foreign, sameClass = plan.sameClass, class = plan.class,
         guid = plan.foreign and plan.guid or nil,
+        -- slots of an inspected player the game never showed (UI.lua, plan.unread)
+        unread = plan.foreign and A.copyUnread and A.copyUnread(plan.unread) or nil,
         -- the choice the plan is shown with: its own, or (a draft, the worn gear) the character's
         buffs = A.buffs.copyCfg(plan.buffs or A.buffs.charCfg())}
     table.insert(cdb.sets, s)
@@ -66,6 +68,7 @@ function presets.update(id, plan)
     if plan.buffs then s.buffs = A.buffs.copyCfg(plan.buffs) end
     s.foreign, s.sameClass, s.class = plan.foreign, plan.sameClass, plan.class
     s.guid = plan.foreign and plan.guid or nil
+    s.unread = plan.foreign and A.copyUnread and A.copyUnread(plan.unread) or nil
     s.t = time()
     A.fire("PRESETS_CHANGED")
     return s
@@ -97,7 +100,7 @@ function presets.duplicate(id)
     local s = presets.get(id)
     if not s then return end
     return presets.create({name = s.name, gear = s.gear, talents = s.talents, foreign = s.foreign, sameClass = s.sameClass,
-        class = s.class, guid = s.guid, buffs = s.buffs}, s.name .. " (копия)")
+        class = s.class, guid = s.guid, buffs = s.buffs, unread = s.unread}, s.name .. " (копия)")
 end
 
 ---------------------------------------------------------------- text form
@@ -196,62 +199,116 @@ function presets.locate(want, exceptSlot)
     if best then return "bag", best.bag, best.slot end
 end
 
+-- Putting a set on. The plan is taken as it is at the click (a copy: edits made while the
+-- items go on change nothing). For each of its slots, in turn and on the bags and the
+-- character as they are at that moment:
+--   the very item (enchant and gems too) is on already - nothing to do;
+--   such a copy lies in the bags - it goes on;
+--   the same item is on with another enchant or other gems and there is no such copy - it
+--     stays, and the report says so (the addon sets no gems and applies no enchants);
+--   another copy of the item lies in the bags - it goes on, the report says it differs;
+--   the item is worn in another slot the plan does not want it in - it is moved;
+--   else it is missing (also the second ring when both slots want it and there is one).
+-- A step counts once the slot really holds the item (read again after the game answers).
+-- Slots the plan leaves empty are not touched.
 local running
+local STEP, TRIES = 0.4, 4
 function presets.equip(g, label)
     if running then return end
     if InCombatLockdown() or UnitAffectingCombat("player") then
         A.print("В бою вещи не меняются.")
         return
     end
-    local queue, missing = {}, {}
-    for _, def in ipairs(A.SLOTS) do
-        local want = g[def.slot]
-        if want then
-            local have = items.parse(GetInventoryItemLink("player", def.slot))
-            if not (have and have.id == want.id) then queue[#queue + 1] = def.slot end
-        end
+    local plan = A.gear.copy(g)
+    local queue = {}
+    for _, def in ipairs(A.SLOTS) do if plan[def.slot] then queue[#queue + 1] = def.slot end end
+    local function worn(slot) return items.parse(GetInventoryItemLink("player", slot)) end
+    local function nameOf(slot)
+        local e = plan[slot]
+        return A.slotDef[slot].name .. ": " .. (items.name(e.id) or ("#" .. e.id))
     end
-    if #queue == 0 then
-        A.print("Всё из набора уже надето.")
-        return
+    local done, already, differ, missing, failed = 0, 0, {}, {}, {}
+    local function report(stopped)
+        running = nil
+        local parts = {}
+        if stopped then parts[#parts + 1] = "Начался бой: смена вещей прервана." end
+        if done > 0 or #differ + #missing + #failed > 0 or stopped then
+            parts[#parts + 1] = format("Надето: %d%s.", done, already > 0 and (", уже было: " .. already) or "")
+        else
+            parts[#parts + 1] = "Всё из набора уже надето."
+        end
+        if #differ > 0 then
+            parts[#parts + 1] = "С другими чарами или камнями (аддон их не ставит): " .. table.concat(differ, "; ") .. "."
+        end
+        if #missing > 0 then parts[#parts + 1] = "Нет в сумках: " .. table.concat(missing, "; ") .. "." end
+        if #failed > 0 then parts[#parts + 1] = "Не наделось: " .. table.concat(failed, "; ") .. "." end
+        A.print((label and ("«" .. label .. "»: ") or "") .. table.concat(parts, " "))
+        A.fire("EQUIP_DONE")
     end
     running = true
-    local changed = 0
-    local function step()
-        local slot = table.remove(queue, 1)
-        if not slot then
-            running = nil
-            local msg = format("Надето: %d.", changed)
-            if #missing > 0 then
-                local names = {}
-                for _, e in ipairs(missing) do names[#names + 1] = items.name(e.id) or ("#" .. e.id) end
-                msg = msg .. " Нет в сумках: " .. table.concat(names, ", ")
-            end
-            A.print((label and ("«" .. label .. "»: ") or "") .. msg)
-            A.fire("EQUIP_DONE")
-            return
-        end
-        if InCombatLockdown() then running = nil; A.print("Начался бой: смена вещей прервана."); return end
-        local want = g[slot]
-        local where, a, b = presets.locate(want, slot)
-        ClearCursor()
-        if where == "bag" then
-            PickupContainerItem(a, b)
-            EquipCursorItem(slot)
-            changed = changed + 1
-        elseif where == "worn" then
-            PickupInventoryItem(a)
-            EquipCursorItem(slot)
-            changed = changed + 1
+    local step
+    -- the game has answered (or not): does the slot hold the item now
+    local function verify(slot, tries)
+        local have = worn(slot)
+        if have and have.id == plan[slot].id then
+            done = done + 1
+            A.after(0.05, step)
+        elseif tries >= TRIES then
+            failed[#failed + 1] = nameOf(slot)
+            A.after(0.05, step)
         else
-            missing[#missing + 1] = want
+            A.after(STEP, function() verify(slot, tries + 1) end)
+        end
+    end
+    step = function()
+        local slot = table.remove(queue, 1)
+        if not slot then report() return end
+        if InCombatLockdown() then report(true) return end
+        local want = plan[slot]
+        local have = worn(slot)
+        if have and items.same(have, want) then
+            already = already + 1
+            return step()
+        end
+        -- the bags as they are now: the very copy first, then any copy of the item
+        local exact, other
+        for _, x in ipairs(bagItems()) do
+            if x.entry.id == want.id then
+                if items.same(x.entry, want) then exact = exact or x else other = other or x end
+            end
+        end
+        local from = exact
+        if not from and have and have.id == want.id then
+            -- the item is on, only its enchant or gems differ, and no better copy is at hand
+            already = already + 1
+            differ[#differ + 1] = nameOf(slot)
+            return step()
+        end
+        from = from or other
+        ClearCursor()
+        if from then
+            if not exact then differ[#differ + 1] = nameOf(slot) end
+            PickupContainerItem(from.bag, from.slot)
+            EquipCursorItem(slot)
+        else
+            -- worn in another slot: moved only when the plan does not want it there as well
+            local src
+            for _, def in ipairs(A.SLOTS) do
+                local e = def.slot ~= slot and worn(def.slot)
+                if e and e.id == want.id and not (plan[def.slot] and plan[def.slot].id == want.id) then src = def.slot break end
+            end
+            if not src then
+                missing[#missing + 1] = nameOf(slot)
+                return step()
+            end
+            PickupInventoryItem(src)
+            EquipCursorItem(slot)
         end
         ClearCursor()
-        A.after(0.4, step)
+        A.after(STEP, function() verify(slot, 1) end)
     end
     step()
 end
-
 function presets.equipByName(name)
     local s = presets.byName(name)
     if not s then A.print("Нет набора «" .. tostring(name) .. "».") return end

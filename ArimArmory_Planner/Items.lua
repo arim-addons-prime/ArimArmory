@@ -162,6 +162,16 @@ end
 ---------------------------------------------------------------- loading from the server
 local pending, failed = {}, {}
 local poll
+-- An item the server did not give (no answer in 20 s, or a refusal) is not asked for again
+-- at once - but not never: after a while it may be asked again (the server was slow, the
+-- connection dropped). failed: id -> when it failed.
+local FAIL_TTL = 60
+local function hasFailed(id)
+    local at = failed[id]
+    if not at then return false end
+    if GetTime() - at > FAIL_TTL then failed[id] = nil return false end
+    return true
+end
 local function anyPending() return next(pending) ~= nil end
 -- Lists that need the stats of many items (the stat filter) load them a few at a time,
 -- so a slot's whole list is not asked of the server at once. One item asked for (a
@@ -194,7 +204,7 @@ local function startPoll()
                 notify()
             elseif now - at > 20 then
                 pending[id] = nil
-                failed[id] = true
+                failed[id] = GetTime()
                 notify()
             end
         end
@@ -209,7 +219,7 @@ function items.request(id)
     id = tonumber(id)
     if not id or id <= 0 then return true end
     if items.loaded(id) then return true end
-    if failed[id] or pending[id] then return false end
+    if hasFailed(id) or pending[id] then return false end
     pending[id] = GetTime()
     if RequestLoadItemDataByID then
         pcall(RequestLoadItemDataByID, id)
@@ -226,7 +236,7 @@ local pumpSoon
 A.on("ITEM_DATA_LOAD_RESULT", function(_, id, ok)
     if not pending[id] then return end
     pending[id] = nil
-    if not ok then failed[id] = true end
+    if not ok then failed[id] = GetTime() end
     notify()
     if not pumpSoon then pumpSoon = A.after(0, function() pumpSoon = nil; pump() end) end
 end)
@@ -254,7 +264,7 @@ end
 function items.requestLater(id)
     id = tonumber(id)
     if not id or id <= 0 or items.loaded(id) then return true end
-    if failed[id] or pending[id] or queued[id] then return false end
+    if hasFailed(id) or pending[id] or queued[id] then return false end
     queued[id] = true
     qTail = qTail + 1
     queue[qTail] = id
@@ -262,7 +272,7 @@ function items.requestLater(id)
     return false
 end
 -- the data of this item will not come (the server does not know it)
-function items.failed(id) return failed[id] == true end
+function items.failed(id) return hasFailed(id) end
 
 ---------------------------------------------------------------- links
 -- An entry is what a slot holds: {id, ench, gems = {g1, g2, g3, g4}, suffix, unique, lvl, extra}
@@ -279,8 +289,11 @@ end
 function items.copy(e)
     if not e then return end
     local g, gi = e.gems or {}, e.gemItems
+    -- extra: true an added socket, false switched off by hand (a gem left past the item's own
+    -- sockets is then not in the set), nil not decided; enchWait: the enchant is not read yet
     return {id = e.id, ench = e.ench or 0, gems = {g[1] or 0, g[2] or 0, g[3] or 0, g[4] or 0},
-        suffix = e.suffix or 0, unique = e.unique or 0, lvl = e.lvl or 0, extra = e.extra or nil, refit = e.refit,
+        suffix = e.suffix or 0, unique = e.unique or 0, lvl = e.lvl or 0, extra = e.extra, refit = e.refit,
+        enchWait = e.enchWait or nil,
         -- which gem item sits in each socket, when known (links only hold the gem's enchant)
         gemItems = gi and {gi[1], gi[2], gi[3], gi[4]} or nil}
 end
@@ -300,8 +313,8 @@ function items.baseString(e)
 end
 -- everything the slot holds, for tooltips and the model. Gems past the item's sockets
 -- (left from the item the slot held before) stay out: the game would show them.
-function items.fullString(e)
-    local g, n = e.gems or {}, items.socketCount(e) or 4
+function items.fullString(e, slot)
+    local g, n = e.gems or {}, items.socketSpan(e, slot)
     local function gem(i) return i <= n and g[i] or 0 end
     return format("item:%d:%d:%d:%d:%d:%d:%d:%d:%d", e.id, e.ench or 0, gem(1), gem(2), gem(3), gem(4),
         e.suffix or 0, e.unique or 0, e.lvl or 0)
@@ -370,14 +383,23 @@ end
 -- The stats of an item for a list filter: its own stats once its data is in (asked for in
 -- its turn, items.requestLater), nil while it loads; nil and true when it never will.
 local NO_STATS = {_sockets = {}}
+-- An item just loaded may give no stats for a moment (GetItemStats answers nil): that is
+-- "still loading", asked again shortly. Only an item that gives none after a while has none.
+local noStatsAt = {}
+local askAgain = A.debounce(1.5, function() A.fire("ITEMS_LOADED") end)
 function items.statsOf(id)
     if not id then return nil, true end
     if not items.loaded(id) then
-        if failed[id] then return nil, true end
+        if hasFailed(id) then return nil, true end
         items.requestLater(id)
         return nil
     end
-    return items.baseStats({id = id}) or NO_STATS
+    local st = items.baseStats({id = id})
+    if st then noStatsAt[id] = nil return st end
+    local at = noStatsAt[id]
+    if not at then at = GetTime(); noStatsAt[id] = at end
+    if GetTime() - at < 5 then askAgain() return nil end
+    return NO_STATS
 end
 
 ---------------------------------------------------------------- sockets and socket bonus
@@ -495,19 +517,58 @@ function items.socketCount(e)
     local sock = items.sockets(e)
     return sock and #sock.colors + (e.extra and 1 or 0) or nil
 end
+-- How many of an entry's gem places count: the one rule of the sums (gear.compute), the
+-- tooltip, the list of differences. The item's own sockets, the added one (the belt's
+-- buckle, the smith's), and - on an item as it was read from the game - the gems past them:
+-- those sit in sockets the server added (a ring may have one on Sirus). Not counted: gems
+-- carried over from another item (refit), and a gem left past the item's sockets where the
+-- added socket was switched off by hand (extra == false).
+-- slot: where the entry sits (nil: the added socket goes by the entry's flag alone)
+function items.socketSpan(e, slot)
+    local def = slot and A.slotDef and A.slotDef[slot] or nil
+    if def and def.cosmetic then return 0 end
+    local canExtra = not def or def.extra
+    local last, g = 0, e.gems or {}
+    for i = 4, 1, -1 do if (g[i] or 0) > 0 then last = i break end end
+    local sock = items.sockets(e)
+    local own = (sock and #sock.colors or 0) + ((e.extra and canExtra) and 1 or 0)
+    if not sock then return e.refit and 0 or math.max(own, last) end
+    if not e.refit and last > own and not (canExtra and e.extra == false) then return last end
+    return own
+end
 
 -- stats of an enchant text such as "+8 к силе": the client's own enchants first,
 -- the text parser for anything else
-local byText
+local byText, textClash
+local function sameStats(a, b)
+    for k, v in pairs(a) do if b[k] ~= v then return false end end
+    for k, v in pairs(b) do if a[k] ~= v then return false end end
+    return true
+end
 function items.statsForText(text)
     if not byText then
-        byText = {}
-        for _, e in pairs(D.ench) do
+        byText, textClash = {}, {}
+        -- several enchants may share a text: the lowest id answers, whatever the order the
+        -- table is walked in (the same numbers every session)
+        local ids = {}
+        for id in pairs(D.ench) do ids[#ids + 1] = id end
+        sort(ids)
+        for _, id in ipairs(ids) do
+            local e = D.ench[id]
             local t, st = e[1], e[2]
-            if t and st and next(st) and not byText[t] then byText[t] = st end
+            if t and st and next(st) then
+                if not byText[t] then byText[t] = st
+                elseif not sameStats(byText[t], st) then textClash[t] = true end
+            end
         end
     end
     text = A.plain(text)
+    -- One text, enchants with other numbers behind it («+10 к рейтингу меткости» is 20 in one
+    -- and 10 in another): the text's own numbers are what the player reads - they are taken.
+    if textClash[text] and A.parseStats then
+        local st = A.parseStats(text)
+        if next(st) then return st end
+    end
     return byText[text] or (A.parseStats and A.parseStats(text)) or {}
 end
 
@@ -593,7 +654,11 @@ local function fillGem(g, ench, itemID)
     g.name = name or (en and en[1]) or ("#" .. ench)
     g.quality, g.ilvl = q, ilvl
     g.icon = icon or [[Interface\Icons\INV_Misc_Gem_01]]
-    g.color = D.gemColor[ench] or (itemID and D.gem[itemID] and D.gem[itemID][2]) or SUBCLASS_COLOR[subID or -1] or 14
+    local color = D.gemColor[ench] or (itemID and D.gem[itemID] and D.gem[itemID][2]) or SUBCLASS_COLOR[subID or -1]
+    -- a gem enchant the data does not know: prismatic is only a stand-in, so such a gem
+    -- counts for no colour (meta gem conditions) and is not held against its socket
+    g.color = color or 14
+    g.colorGuess = color == nil or nil
     if en then
         g.text, g.stats = en[1], en[2]
         g.proc = en[3] and en[3]:find("p") and true or nil
@@ -944,7 +1009,7 @@ function items.classesOf(id, noAsk)
         itemClasses[id] = who
         return who
     end
-    if failed[id] then return nil, true end
+    if hasFailed(id) then return nil, true end
     if not noAsk then items.requestLater(id) end
     return nil, false
 end
@@ -1229,14 +1294,77 @@ end
 do
     local f = CreateFrame("Frame")
     if f.RegisterCustomEvent and pcall(f.RegisterCustomEvent, f, "EJ_DUNGEON_INFO_EX_UPDATE") then
-        f:SetScript("OnEvent", function() capAt = nil end)
+        -- the journal got its realm data anew: the cap, the open difficulties and the
+        -- difficulties of each item are read again, an open list follows
+        f:SetScript("OnEvent", function()
+            capAt = nil
+            if items.journalChanged then items.journalChanged() end
+        end)
     end
 end
--- not out yet on this realm: above the cap, or loot of a closed difficulty
-local function isFuture(id, ilvl, cap)
-    if cap and (ilvl or 0) > cap then return true end
+local band, lshift = bit.band, bit.lshift
+-- Keystone (Mythic+) loot the server gives now: the item is of a keystone family (D.mplus)
+-- and its level is one the server's own reward table names for the end of a run or the
+-- weekly chest of some key. The cap comes from the raids; such loot does not wait for them.
+function items.keystoneOut(id, ilvl, name, inv)
+    local mp = D.mplus
+    if type(mp) ~= "table" or type(mp.fam) ~= "table" or not ilvl then return false end
+    local r = rewardTable()
+    if not r then return false end
+    if not (name and inv) then
+        local n, _, _, _, _, i = items.info(id)
+        name, inv = n, i
+    end
+    if not (name and inv and mp.fam[name .. "#" .. inv]) then return false end
+    for L = 2, r.top do
+        if r.run[L] == ilvl or r.week[L] == ilvl then return true end
+    end
+    return false
+end
+
+-- The difficulties an item drops on, as bits (difficulty d: 2^(d-1)). The journal files an
+-- item under one difficulty (EJ_GetLootInfo); its other answer names every mode (Sirus
+-- C_EncounterJournal.GetItemSourceDrops: Karazhan loot drops on both). Read when first asked.
+local srcMask = {}
+local function diffMask(id)
+    local m = srcMask[id]
+    if m then return m end
+    m = 0
+    local d = srcDiff[id]
+    if d and d >= 1 and d <= 4 then m = lshift(1, d - 1) end
+    local CE = rawget(_G, "C_EncounterJournal")
+    if type(CE) == "table" and type(CE.GetItemSourceDrops) == "function" then
+        local ok, _, _, modes = pcall(CE.GetItemSourceDrops, id)
+        if ok and type(modes) == "table" then
+            for _, text in ipairs(modes) do
+                for k = 1, 4 do
+                    if text == rawget(_G, "RAID_DIFFICULTY" .. k) and band(m, lshift(1, k - 1)) == 0 then m = m + lshift(1, k - 1) end
+                end
+            end
+        end
+    end
+    srcMask[id] = m
+    return m
+end
+items.diffMask = diffMask
+local journalRefresh = A.debounce(0.5, function() if A.fillPicker then A.fillPicker(true) end end)
+function items.journalChanged()
+    srcMask = {}
+    journalRefresh()
+end
+
+-- not out yet on this realm: above the cap, or loot of a closed difficulty (of every one it drops on)
+local function isFuture(id, ilvl, cap, name, inv)
+    if cap and (ilvl or 0) > cap and not items.keystoneOut(id, ilvl, name, inv) then return true end
     local enc = srcEnc[id]
-    return enc ~= nil and not items.instanceOpen(encInstance[enc], srcDiff[id])
+    if enc == nil then return false end
+    local inst = encInstance[enc]
+    if items.instanceOpen(inst, srcDiff[id]) then return false end
+    local m = diffMask(id)
+    for d = 1, 4 do
+        if d ~= srcDiff[id] and band(m, lshift(1, d - 1)) ~= 0 and items.instanceOpen(inst, d) then return false end
+    end
+    return true
 end
 
 local function noteSource(id, enc, inst, diff, ilvl)
@@ -1391,6 +1519,9 @@ function items.candidates(slot, opt)
     local cap = not future and items.progressCap() or nil
     local later, waiting, wished = 0, 0, {}
     local ownSets, keep, others, ask = opt.ownSets, opt.keep, 0, nil
+    -- the difficulty is a raid's: loot from outside the journal has none, so with that source the filter is off
+    if wantInst == "none" then wantDiff = nil end
+    local wantBit = wantDiff and wantDiff >= 1 and wantDiff <= 4 and lshift(1, wantDiff - 1) or nil
     for _, inv in ipairs(def.inv) do
         local b = index[inv]
         if b then
@@ -1417,7 +1548,13 @@ function items.candidates(slot, opt)
                                 if ok and wantEnc then ok = enc == wantEnc end
                             end
                         end
-                        if ok and wantDiff then ok = srcDiff[id] == wantDiff end
+                        -- every difficulty the item drops on counts, not only the one the journal files it under;
+                        -- "10 об." and the like are raid modes: a dungeon's loot is not under them
+                        if ok and wantDiff then
+                            local enc = srcEnc[id]
+                            local info = enc and items.instances[encInstance[enc]]
+                            ok = info ~= nil and info.raid and (srcDiff[id] == wantDiff or (wantBit ~= nil and band(diffMask(id), wantBit) ~= 0)) or false
+                        end
                         if ok and words then ok = A.searchHit(words, name) end
                         local wish, exact
                         if ok and wl then wish, exact = items.wishOf(id, name, wl) end
@@ -1428,7 +1565,7 @@ function items.candidates(slot, opt)
                         -- up to 284); the later phases' ones (the 303 cloaks) wait.
                         local legend = (q or 0) == 5 and cap and (ilvl or 0) <= cap + LEGEND_AHEAD
                         if ok and not future and not exact and not legend
-                            and isFuture(id, ilvl, inv ~= 4 and inv ~= 19 and cap or nil) then
+                            and isFuture(id, ilvl, inv ~= 4 and inv ~= 19 and cap or nil, name, inv) then
                             ok, later = false, later + 1
                         end
                         -- a piece of another class's set (tier, PvP) the class cannot put
@@ -1471,22 +1608,47 @@ function items.candidates(slot, opt)
     for i = 1, #found do out[i] = found[i][1] end
     -- the classes of the items not read yet: the top of the list first
     if ask then for i = 1, #out do if ask[out[i]] then items.requestLater(out[i]) end end end
-    return out, later, waiting, wished, others
+    -- An id typed in that the lists do not hold (they keep epics of item level 200-303 with
+    -- a name in this language): the item itself is asked of the game. note says what came
+    -- of it: {id, state = "outside" (listed now, with why), "slot" (it is for another slot),
+    -- "loading", "unknown"}
+    local note
+    if textId and not out[1] and textId > 0 then
+        local name, q, ilvl, classID, _, inv = items.info(textId)
+        if name and inv and inv > 0 then
+            if def.accept[inv] then
+                out[1] = textId
+                note = {id = textId, state = "outside", name = name, quality = q, ilvl = ilvl}
+            else
+                note = {id = textId, state = "slot", name = name}
+            end
+        elseif name then
+            note = {id = textId, state = "slot", name = name}
+        elseif hasFailed(textId) then
+            note = {id = textId, state = "unknown"}
+        else
+            items.request(textId)
+            note = {id = textId, state = hasFailed(textId) and "unknown" or "loading"}
+        end
+    end
+    return out, later, waiting, wished, others, note
 end
 
 ---------------------------------------------------------------- forgetting
 A.listen("UNLOAD", function()
     index, building = nil, false
     items.gemList, items.instances = {}, {}
-    srcEnc, srcDiff, encInstance, openCache = {}, {}, {}, {}
+    srcEnc, srcDiff, encInstance, openCache, srcMask = {}, {}, {}, {}, {}
     entryLevels, capAt = {}, nil
     if items.clearCaches then items.clearCaches() end
 end)
 
 function items.clearCaches()
     queue, queued, qHead, qTail = {}, {}, 1, 0
-    baseCache, socketCache, byText, gemByEnch = {}, {}, nil, nil
+    baseCache, socketCache, byText, textClash, gemByEnch = {}, {}, nil, nil, nil
     gemCache, gemItemCache, itemSet = {}, {}, nil
     realmVersion, kindLevel = {}, nil
     itemClasses = {}
+    -- what failed to load may be asked for again
+    failed, noStatsAt = {}, {}
 end

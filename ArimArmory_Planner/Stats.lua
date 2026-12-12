@@ -559,7 +559,11 @@ local function derive1(res, base, L, B, tal, sheet)
     local useBuffs = B and B.enabled
     -- with the buffs off the haste is the rating's (the character sheet's): only the own
     -- auras multiply it
-    local hb = (useBuffs and sel) or (B and B.ownOnly) or nil
+    -- The full way counts the haste auras of the chosen set - and with the buffs off that
+    -- set is what is on the character, so the same buffs give the same haste whether they
+    -- are ticked by hand or just on (the live haste is the rating's alone: nothing is
+    -- counted twice). The window's way shows the rating's haste alone either way.
+    local hb = B and (((useBuffs or not sheet) and sel) or B.ownOnly) or nil
     local mt, st2, rt = 1 + TP.meleeHaste / 100, 1 + TP.spellHaste / 100, 1 + TP.rangedHaste / 100
     -- the window shows the rating's haste alone; _haste: the parts, for the rows' tooltip
     d._haste = {}
@@ -599,9 +603,31 @@ local function derive1(res, base, L, B, tal, sheet)
     local pSel = max(0, (L.parryR or 0) + (dg("parry") + parryStr) / per(CR_PARRY)) + defSel
     d.parry = L.parry > 0 and max(0, L.parry - dim(pNow, PARRY_CAP[class]) + dim(pSel, PARRY_CAP[class])
         + TP.parry - TL.parry) or 0
-    d.block = L.block > 0 and (L.block + dg("block") / per(CR_BLOCK) + ddef * .04 + TP.block - TL.block) or 0
-    d.bv = L.bv > 0 and max(0, (L.bv / (1 + TL.bvPct / 100) + dg("bv") + (L.hasShield and de("str") / 2 or 0))
-        * (1 + TP.bvPct / 100)) or 0
+    -- Block is the PLAN's shield: with none in its off hand nothing is blocked, whatever is
+    -- on the character now; with one, the character's numbers move by what the plan changes.
+    -- A shield put on in the plan while none is worn and the client gives no block without
+    -- one: the base by the game's own formula (5% and .04% per point of defense above the
+    -- level's; half the strength less 10) - an estimate, marked so (_blockGuess).
+    local off = res.slots[17]
+    local planShield = off and off.inv == 14 and (class == "WARRIOR" or class == "PALADIN" or class == "SHAMAN")
+    if not planShield then
+        d.block, d.bv = 0, 0
+    else
+        if L.block > 0 then
+            d.block = max(0, L.block + dg("block") / per(CR_BLOCK) + ddef * .04 + TP.block - TL.block)
+        else
+            d.block = max(0, 5 + (d.defense - (UnitLevel("player") or 80) * 5) * .04
+                + rating("block", res, sel, TP) / per(CR_BLOCK) + TP.block)
+            d._blockGuess = true
+        end
+        if L.bv > 0 then
+            d.bv = max(0, (L.bv / (1 + TL.bvPct / 100) + dg("bv") + de("str") / 2) * (1 + TP.bvPct / 100))
+        else
+            d.bv = max(0, (max(0, eff.str / 2 - 10) + rating("bv", res, sel, TP)) * (1 + TP.bvPct / 100))
+            d._blockGuess = true
+        end
+        if not L.hasShield then d._blockGuess = true end
+    end
     -- an attacker's miss: 5% and the defense's part, diminished like dodge and parry
     d.missed = 5 + dim(defSel, MISS_CAP)
     -- avoidance: the attacks that never land - missed, dodged, parried; with the block it is

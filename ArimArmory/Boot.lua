@@ -34,7 +34,7 @@ local function stub(name)
     end
     A[name] = self
 end
-for _, name in ipairs({"toggle", "open", "toggleSettings", "loadUnit", "debugDump"}) do stub(name) end
+for _, name in ipairs({"toggle", "open", "toggleSettings", "loadUnit", "inspectUnit", "debugDump"}) do stub(name) end
 
 ---------------------------------------------------------------- whose talents the inspect data holds
 -- The inspect API holds the talents of the last player the server answered about. Whose
@@ -120,8 +120,9 @@ end
 local function inspectButton()
     if A.inspectButton or not InspectFrame then return end
     local b = ui.button(InspectFrame, "Arim Armory", function()
-        local unit = InspectFrame.unit or "target"
-        if not A.loadUnit(unit) then A.print("Не удалось прочитать вещи этого игрока.") end
+        -- the same way as «Снять набор с цели» of the planner's menu: the player is pinned, the
+        -- read is tried again while his items are on their way, unsaved changes are asked about
+        A.inspectUnit(InspectFrame.unit or "target", true)
     end)
     b:SetWidth(104); b:SetHeight(22)
     followTabs(b, InspectFrame, "InspectFrameTab")

@@ -546,8 +546,24 @@ local function statEntries()
         notes[#notes + 1] = {kind = "text", label = "Баффы учтены: выбрано " .. n, color = t.c.good,
             onClick = function() if A.selectPage then A.selectPage("buffs") end end}
     end
-    if S.plan.foreign and not S.plan.sameClass then
-        notes[#notes + 1] = {kind = "text", label = "Чужой набор: таланты взяты ваши", color = t.c.dim}
+    if S.plan.foreign then
+        notes[#notes + 1] = {kind = "text", color = t.c.dim,
+            label = S.plan.sameClass and "Чужой набор: расчет на вашем персонаже" or "Чужой набор: расчет на вашем персонаже, таланты ваши",
+            tip = function(tip)
+                tip:SetText("Чужой набор на вашем персонаже")
+                tip:AddLine("Числа показывают, что дали бы эти вещи вам: раса, базовые характеристики, баффы и профессии взяты "
+                    .. "у вашего персонажа" .. (S.plan.sameClass and "" or ", таланты тоже ваши") .. ". У владельца набора цифры в окне "
+                    .. "персонажа будут другими. Сравнивать с ним напрямую можно уровень предметов, вещи, камни и чары.", .82, .86, .89, true)
+            end}
+    end
+    if P._blockGuess then
+        notes[#notes + 1] = {kind = "text", label = "Блок: оценка (щит сейчас не надет)", color = t.c.gold,
+            tip = function(tip)
+                tip:SetText("Блок посчитан по формуле")
+                tip:AddLine("В наборе есть щит, а на персонаже его нет, поэтому шанс и величина блока взяты не из игры, а по общей "
+                    .. "формуле: 5% и защита сверх уровня, половина силы без 10 и то, что дают вещи. Наденьте щит - цифры станут точными.",
+                    .82, .86, .89, true)
+            end}
     end
     if S.res.missing > 0 then
         notes[#notes + 1] = {kind = "text", label = "Загрузка предметов с сервера: " .. S.res.missing, color = t.c.dim}
@@ -571,64 +587,127 @@ end
 local function diffEntries(plan, cmp, cmpName, tp, tc)
     local t = A.theme
     local out = {}
-    local itemRows, enchRows = {}, {}
+    local itemRows, enchRows, socketRows, otherRows = {}, {}, {}, {}
+    -- an item the character has just as the plan wants it (enchant and gems too): nothing to do with it
+    local had
+    local function exact(e)
+        if not had then
+            had = {}
+            for _, x in ipairs(presets.bagItems()) do had[#had + 1] = x.entry end
+            for _, def in ipairs(A.SLOTS) do
+                local w = S.equipped and S.equipped[def.slot]
+                if w then had[#had + 1] = w end
+            end
+        end
+        for _, x in ipairs(had) do if items.same(x, e) then return true end end
+        return false
+    end
+    local function enchText(id)
+        local en = D.ench[id]
+        return en and en[1] or ("#" .. id), en
+    end
+    local function gemOf(e, i)
+        local id = e.gems and e.gems[i] or 0
+        if id <= 0 then return nil end
+        local g = items.socketGem(e, i)
+        return (g and g.name) or ("#" .. id), g
+    end
+    -- gems to cut: a gem cannot be taken out of an item, so one counts as had only where the
+    -- very item the plan keeps holds it in the very socket
+    local need, hint = {}, {}
     for _, def in ipairs(A.SLOTS) do
         local a, b = plan[def.slot], cmp[def.slot]
+        local kept = a and b and a.id == b.id
+        local ready = a and not kept and exact(a)
         if not items.same(a, b) then
-            if a and (not b or a.id ~= b.id) then
+            local before = #itemRows + #enchRows + #socketRows + #otherRows
+            if a and not kept then
                 local name, q = items.name(a.id)
                 local status = owned(a)
                 itemRows[#itemRows + 1] = {kind = "text", label = def.name .. ": " .. hex(A.qualityHex(q)) .. (name or ("#" .. a.id)) .. "|r",
                     right = status or "нет", deltaColor = status and t.c.good or t.c.warn,
                     tip = function() A.tipItem(GameTooltip:GetOwner() or panel, a, nil, def.slot) end}
             elseif not a and b then
-                itemRows[#itemRows + 1] = {kind = "text", label = def.name .. ": снять", color = t.c.dim}
+                local name = items.name(b.id)
+                itemRows[#itemRows + 1] = {kind = "text", label = def.name .. ": снять", color = t.c.dim,
+                    tip = name and function(tip) tip:SetText("Снять: " .. name, 1, 1, 1, 1, true) end or nil}
+            elseif kept and (a.suffix or 0) ~= (b.suffix or 0) then
+                otherRows[#otherRows + 1] = {kind = "text", label = def.name .. ": другие случайные свойства", color = t.c.warn}
             end
-            if a and (a.ench or 0) > 0 and (not b or (b.ench or 0) ~= a.ench) then
-                local en = D.ench[a.ench]
-                local text = en and en[1] or ("#" .. a.ench)
+            -- enchants: a new one to apply (a new item has to be enchanted anew, even with the
+            -- same enchant, unless the character has it ready), one to take off
+            local ea, eb = a and (a.ench or 0) or 0, b and (b.ench or 0) or 0
+            if a and ea > 0 and not ready and (not kept or ea ~= eb) then
+                local text, en = enchText(ea)
                 local skill = en and en[5] or 0
                 local note = skill > 0 and gear.PROF_NAME[skill] or nil
+                local old = kept and eb > 0 and enchText(eb) or nil
                 enchRows[#enchRows + 1] = {kind = "text", label = def.name .. ": " .. text, color = t.c.good,
                     right = note and (buffs.hasProf(skill) and "есть" or "нужна проф.") or nil,
                     deltaColor = note and (buffs.hasProf(skill) and t.c.good or t.c.warn) or nil,
                     tip = function(tip)
                         tip:SetText(text, .25, 1, .25, 1, true)
-                        local apply = D.apply[a.ench]
+                        local apply = D.apply[ea]
                         if apply and apply[1] then tip:AddLine(apply[1][2], 1, 1, 1, true) end
                         if note then tip:AddLine("Требуется: " .. note .. (en[6] and en[6] > 0 and (" (" .. en[6] .. ")") or ""), 1, .8, .3) end
+                        if old then tip:AddLine("Вместо: " .. old, .6, .6, .6, true) end
+                    end}
+            elseif kept and ea == 0 and eb > 0 then
+                local old = enchText(eb)
+                enchRows[#enchRows + 1] = {kind = "text", label = def.name .. ": без чар", color = t.c.dim, right = "снять",
+                    tip = function(tip)
+                        tip:SetText("Чары убраны", 1, 1, 1)
+                        tip:AddLine("Было: " .. old, .6, .6, .6, true)
                     end}
             end
+            -- the added socket of the same item (the belt's buckle, the smith's)
+            if kept and (a.extra and true or false) ~= (b.extra and true or false) then
+                local what = def.buckle and "пряжку" or "гнездо кузнеца"
+                otherRows[#otherRows + 1] = {kind = "text", label = def.name .. ": " .. (a.extra and "добавить " or "убрать ") .. what,
+                    color = a.extra and t.c.good or t.c.dim}
+            end
+            -- the same item, socket by socket: a gem set, changed, moved or taken out
+            if kept then
+                local n = math.max(items.socketSpan(a, def.slot), items.socketSpan(b, def.slot))
+                for i = 1, n do
+                    local ga, gb = a.gems and a.gems[i] or 0, b.gems and b.gems[i] or 0
+                    if ga ~= gb then
+                        local newName, g = gemOf(a, i)
+                        local oldName = gemOf(b, i)
+                        socketRows[#socketRows + 1] = {kind = "text",
+                            label = def.name .. ", гн. " .. i .. ": " .. (newName and (hex(A.qualityHex(g and g.quality)) .. newName .. "|r") or "убрать камень"),
+                            color = newName and t.c.ink or t.c.dim,
+                            tip = function(tip)
+                                tip:SetText(def.name .. ", гнездо " .. i, 1, 1, 1)
+                                tip:AddLine("Стало: " .. (newName or "пусто"), .25, 1, .25, true)
+                                tip:AddLine("Было: " .. (oldName or "пусто"), .6, .6, .6, true)
+                            end}
+                    end
+                end
+            end
+            -- nothing above says how the slot differs: say that it does (never a false "no difference")
+            if before == #itemRows + #enchRows + #socketRows + #otherRows then
+                otherRows[#otherRows + 1] = {kind = "text", label = def.name .. ": отличается", color = t.c.dim}
+            end
         end
-    end
-    -- gems: what the plan has beyond the compared set
-    local function count(g)
-        local c, hint = {}, {}
-        for _, e in pairs(g) do
-            -- gems past the item's sockets are not really in it
-            for i = 1, items.socketCount(e) or 4 do
-                local id = e.gems and e.gems[i] or 0
-                if id > 0 then
-                    c[id] = (c[id] or 0) + 1
-                    if e.gemItems and e.gemItems[i] then hint[id] = e.gemItems[i] end
+        if a and not ready then
+            for i = 1, items.socketSpan(a, def.slot) do
+                local id = a.gems and a.gems[i] or 0
+                if id > 0 and not (kept and (b.gems and b.gems[i] or 0) == id) then
+                    need[id] = (need[id] or 0) + 1
+                    if a.gemItems and a.gemItems[i] then hint[id] = a.gemItems[i] end
                 end
             end
         end
-        return c, hint
     end
-    local ca, hint = count(plan)
-    local cb = count(cmp)
     local gemRows = {}
-    for id, n in pairs(ca) do
-        local need = n - (cb[id] or 0)
-        if need > 0 then
-            local g = hint[id] and items.gemItem(hint[id]) or items.gem(id)
-            gemRows[#gemRows + 1] = {kind = "text", label = need .. " x " .. hex(A.qualityHex(g and g.quality)) .. (g and g.name or ("#" .. id)) .. "|r",
-                sortKey = (g and g.name) or "",
-                tip = function(tip)
-                    if g and g.id then tip:SetHyperlink("item:" .. g.id) else tip:SetText(g and g.name or ("#" .. id)) end
-                end}
-        end
+    for id, n in pairs(need) do
+        local g = hint[id] and items.gemItem(hint[id]) or items.gem(id)
+        gemRows[#gemRows + 1] = {kind = "text", label = n .. " x " .. hex(A.qualityHex(g and g.quality)) .. (g and g.name or ("#" .. id)) .. "|r",
+            sortKey = (g and g.name) or "",
+            tip = function(tip)
+                if g and g.id then tip:SetHyperlink("item:" .. g.id) else tip:SetText(g and g.name or ("#" .. id)) end
+            end}
     end
     table.sort(gemRows, function(x, y) return x.sortKey < y.sortKey end)
     local function section(name, rows)
@@ -637,14 +716,16 @@ local function diffEntries(plan, cmp, cmpName, tp, tc)
         for _, r in ipairs(rows) do out[#out + 1] = r end
     end
     section("Предметы", itemRows)
-    section("Камни", gemRows)
+    section("Камни: достать", gemRows)
+    section("Гнезда", socketRows)
     section("Чары", enchRows)
+    section("Прочее", otherRows)
     if tp and tc and not talents.same(tp, tc) then
         out[#out + 1] = {kind = "header", label = "Таланты"}
         out[#out + 1] = {kind = "text", label = talents.summary(tp) .. "  вместо  " .. talents.summary(tc)}
     end
     if #out == 0 then
-        out[1] = {kind = "text", label = "С «" .. (cmpName or "") .. "» отличий нет.", color = t.c.dim}
+        out[1] = {kind = "text", label = "В вещах, камнях и чарах отличий с «" .. (cmpName or "") .. "» нет.", color = t.c.dim}
     end
     return out
 end
@@ -1165,7 +1246,8 @@ function A.buildSide(f)
     buffBox.buttons = {}
     for i, p in ipairs({{"Как сейчас", buffs.selectPresent, "Выбрать то, что висит на персонаже."},
         {"Полный рейд", buffs.selectRaid, "Лучший бафф каждого вида и дебаффы на цели."},
-        {"Снять все", buffs.clear, "Без баффов: голые характеристики набора."}}) do
+        {"Снять все", buffs.clear, "Без баффов и без еды: голые характеристики набора. Еда, которая сейчас на персонаже, "
+            .. "тоже снимается; вернуть ее - «Как сейчас» или отметить блюдо. Свои ауры от талантов считаются отдельно (отметка «Свои ауры»)."}}) do
         local b = ui.button(buffBox, p[1], function()
             buffs.cfg().enabled = true
             p[2]()

@@ -2,7 +2,7 @@
 ## Title: Arim Armory
 ## Notes: Планировщик экипировки: любые вещи, чары и камни (и черные бриллианты) в любой слот, таланты, баффы, наборы и сравнение характеристик.
 ## Author: Arim
-## Version: 1.7.6
+## Version: 1.7.7
 ## SavedVariables: ArimArmoryDB
 ## SavedVariablesPerCharacter: ArimArmoryCharDB
 Core.lua

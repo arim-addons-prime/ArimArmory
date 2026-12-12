@@ -660,7 +660,8 @@ local function selTotals(keys, found, mix, c, live)
     local t = buffs.totals(keys, found, c.imp, mix, live, c)
     local dish = false
     for k in pairs(keys) do if buffs.byKey[k] and buffs.byKey[k].food then dish = true end end
-    if found.__food and not dish then merge(t, buffs.foodTotals(found.__food)) end
+    -- (c.noFood: «Снять все» took the food off too - it stays off until «Как сейчас»)
+    if found.__food and not dish and not c.noFood then merge(t, buffs.foodTotals(found.__food)) end
     return t
 end
 
@@ -680,7 +681,7 @@ function buffs.state(cfg, opts)
     for k in pairs(found) do if k ~= "__food" then present[k] = true end end
     local c = cfg or buffs.cfg()
     local real = opts and opts.real
-    if real then c = {enabled = c.enabled, imp = c.imp, sel = c.sel, own = c.own} end
+    if real then c = {enabled = c.enabled, imp = c.imp, sel = c.sel, own = c.own, noFood = c.noFood} end
     local now = buffs.totals(present, found, c.imp, mix, true, c)
     if found.__food then merge(now, buffs.foodTotals(found.__food)) end
     local sel, selKeys
@@ -800,6 +801,7 @@ function buffs.selectPresent()
     local found = buffs.scan()
     local c = buffs.cfg()
     c.sel = {}
+    c.noFood = nil
     for k in pairs(found) do if k ~= "__food" then c.sel[k] = true end end
     A.fire("BUFFS_CHANGED")
 end
@@ -815,8 +817,12 @@ function buffs.selectRaid()
     for _, k in ipairs(RAID) do c.sel[k] = true end
     A.fire("BUFFS_CHANGED")
 end
+-- nothing at all: the food on the character goes too (it used to stay in the numbers,
+-- since no dish was ticked) - until «Как сейчас» or a dish ticked by hand
 function buffs.clear()
-    buffs.cfg().sel = {}
+    local c = buffs.cfg()
+    c.sel = {}
+    c.noFood = true
     A.fire("BUFFS_CHANGED")
 end
 

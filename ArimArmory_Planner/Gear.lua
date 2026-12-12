@@ -202,7 +202,9 @@ local function realEnchant(unit, slot, e)
             end
         end
     end
-    return best, sawIllusion
+    -- third: the tooltip was there. A worn item's tooltip has more than its name; an empty
+    -- one (the client has not got the item yet) says nothing about the enchant
+    return best, sawIllusion, tip:NumLines() >= 2
 end
 
 -- one slot of a unit: its entry, nil when there is no link (nothing, or still loading)
@@ -225,10 +227,23 @@ function gear.readSlot(unit, def)
     -- a weapon enchant this data does not know may be a newer illusion: its tooltip tells
     local unknown = not en and (e.ench or 0) > 0 and (def.slot == 16 or def.slot == 17 or def.slot == 18)
     if illusion or unknown then
-        local real, sawIllusion = realEnchant(unit, def.slot, e)
+        local real, sawIllusion, ready = realEnchant(unit, def.slot, e)
         if illusion or sawIllusion then e.ench = real or 0 end
+        -- No tooltip yet: what is under the illusion is not known, which is not "no enchant".
+        -- The entry is marked and read again (UI.lua: the inspect queue, recompute).
+        if not ready and not real then e.enchWait = true end
     end
     return e
+end
+
+-- An entry whose enchant could not be read (enchWait) is read again from the unit that
+-- wears the same item. true when the enchant is known now.
+function gear.retryEnchant(unit, def, e)
+    if not (e and e.enchWait) then return false end
+    local now = gear.readSlot(unit, def)
+    if not now or now.id ~= e.id or now.enchWait then return false end
+    e.ench, e.enchWait = now.ench or 0, nil
+    return true
 end
 
 function gear.fromUnit(unit)
@@ -314,8 +329,10 @@ end
 
 -- The picker before 1.2 always stored the first version of a gem (D.gem); Sirus keeps
 -- several (D.gemVar) and the realm gives one of them. A known realm version replaces
--- that first one; a version still being guessed is left for a later session.
+-- that first one; a version still being guessed is left until the gem's data is in (the
+-- plan on screen is looked at again with every recount). Returns how many were put right.
 function gear.fixGemVersions(g)
+    local n = 0
     for _, e in pairs(g or {}) do
         for i = 1, 4 do
             local ench = e.gems and e.gems[i] or 0
@@ -327,16 +344,47 @@ function gear.fixGemVersions(g)
                     e.gems[i] = ver
                     e.gemItems = e.gemItems or {}
                     e.gemItems[i] = item
+                    n = n + 1
                 end
             end
         end
     end
+    return n
 end
 
 function gear.copy(g)
     local out = {}
     for slot, e in pairs(g or {}) do out[slot] = items.copy(e) end
     return out
+end
+
+-- A set that holds a misread enchant (gear.misreadEnchant) is put right once its item is
+-- known: one's own set takes the enchant of the worn copy of the same item, another
+-- player's set has none (this character's weapon tells nothing about his). The sum itself
+-- (gear.compute) changes nothing in the set it is given. true when something changed.
+function gear.fixMisread(g, eq, foreign)
+    local changed = false
+    for slot, e in pairs(g or {}) do
+        if slot == 16 or slot == 17 or slot == 18 then
+            local _, _, _, classID = items.info(e.id)
+            if misreadEnchant(e, slot, classID) then
+                e.ench = foreign and 0 or wornEnchant(e, slot, eq, classID)
+                changed = true
+            end
+        end
+    end
+    return changed
+end
+
+-- An inspected player's slot older versions filled with what the game named for it: under a
+-- transmogrification that is the LOOK, not the item. It cannot be told from a real item
+-- for sure; a bare entry (no enchant, gems, suffix, level) of an item far below the rest
+-- of a level 80 set is most likely one ("Невидимая броня", item level 1).
+function gear.looksLikeLook(e)
+    if not e or (e.ench or 0) ~= 0 or (e.lvl or 0) ~= 0 or (e.suffix or 0) ~= 0 or (e.unique or 0) ~= 0 then return false end
+    for i = 1, 4 do if (e.gems and e.gems[i] or 0) ~= 0 then return false end end
+    local _, _, ilvl = items.info(e.id)
+    return ilvl ~= nil and ilvl > 0 and ilvl < 150
 end
 
 function gear.sameSlot(a, b, slot)
@@ -457,8 +505,10 @@ function gear.compute(g, profs)
             local name, q, ilvl, classID, subID, inv = items.info(e.id)
             s.name, s.quality, s.ilvl, s.inv, s.classID, s.subID = name, q, ilvl, inv, classID, subID
             if slot == 16 then mainInv = inv elseif slot == 17 then offInv = inv end
-            -- a set holding a misread enchant (gear.misreadEnchant) is put right once the item is known
-            if misreadEnchant(e, slot, classID) then e.ench = wornEnchant(e, slot, A.state and A.state.equipped, classID) end
+            -- a misread enchant (gear.misreadEnchant) does not count; the set itself is put right
+            -- by gear.fixMisread, where it is known whose set it is - the sum changes nothing in it
+            local ench = e.ench or 0
+            if ench > 0 and misreadEnchant(e, slot, classID) then ench = 0; s.enchMisread = true end
             if not def.cosmetic then
                 local base = items.baseStats(e)
                 if base then
@@ -470,7 +520,7 @@ function gear.compute(g, profs)
                 end
             end
             -- enchant
-            local en = (e.ench or 0) > 0 and D.ench[e.ench]
+            local en = ench > 0 and D.ench[ench]
             if en then
                 s.enchText, s.enchStats = en[1], en[2]
                 if lacks(en[5]) then
@@ -479,8 +529,16 @@ function gear.compute(g, profs)
                 else
                     add(st, en[2])
                 end
-            elseif (e.ench or 0) > 0 then
-                s.enchText = "Чары #" .. e.ench
+            elseif ench > 0 then
+                -- an enchant this data does not know: nothing of it is in the sums, and that is told
+                s.enchText = "Чары #" .. ench
+                s.enchUnknown = true
+                r.warn.unknown = (r.warn.unknown or 0) + 1
+            end
+            -- the enchant could not be read yet (gear.readSlot): not "no enchant"
+            if e.enchWait then
+                s.enchWait = true
+                r.warn.wait = (r.warn.wait or 0) + 1
             end
             -- sockets: the item's own, then the added one
             local sock = not def.cosmetic and items.sockets(e)
@@ -499,7 +557,9 @@ function gear.compute(g, profs)
             -- gems of the entry past the item's own sockets sit in sockets the server added
             -- (on Sirus a ring may have one): a worn or inspected item really has them. Gems
             -- carried from another item are fitted before (gear.refitGems), so none are left over.
-            if sock and not e.refit and lastGem(e) > n then
+            -- Where the added socket is the player's own choice (belt, bracers, gloves) and it was
+            -- switched off (extra == false), a gem left past the item's sockets is not in the set.
+            if sock and not e.refit and lastGem(e) > n and not (def.extra and e.extra == false) then
                 for i = n + 1, lastGem(e) do colors[i] = "prismatic" end
                 n = lastGem(e)
             end
@@ -528,23 +588,39 @@ function gear.compute(g, profs)
                     gem = nil
                 end
                 if gem then
+                    info.fits = color == nil or gem.colorGuess or items.gemFits(gem, color)
+                    info.match = color ~= nil and items.gemMatches(gem, color)
+                    -- a gem this data does not know: nothing of it is in the sums
+                    if gem.colorGuess and not next(gem.stats or {}) then
+                        s.warn.unknownGem = true
+                        r.warn.unknown = (r.warn.unknown or 0) + 1
+                    end
+                end
+                -- a gem the socket does not take (a plain gem in a meta socket, a meta gem in a
+                -- plain one: left there by the item the slot held before) cannot be put in
+                -- the game either: shown, marked, not counted
+                if gem and not info.fits then
+                    s.warn.fit = true
+                    r.warn.fit = (r.warn.fit or 0) + 1
+                    if i <= native then matched = false end
+                    gem = nil
+                end
+                if gem then
                     if gem.skill == 755 then
                         jcGems = jcGems + 1
                         info.jc = true
                     end
-                    info.fits = color == nil or items.gemFits(gem, color)
-                    info.match = color ~= nil and items.gemMatches(gem, color)
                     if gem.meta then
                         r.metas[#r.metas + 1] = {slot = slot, gem = gem}
                         counts[1] = counts[1] + 1
                     else
                         add(st, gem.stats)
-                        local m = gem.color or 0
+                        local m = gem.colorGuess and 0 or (gem.color or 0)
                         if band(m, 2) ~= 0 then counts[2] = counts[2] + 1 end
                         if band(m, 4) ~= 0 then counts[3] = counts[3] + 1 end
                         if band(m, 8) ~= 0 then counts[4] = counts[4] + 1 end
                     end
-                elseif color and not info.noProf then
+                elseif color and not info.noProf and info.fits ~= false then
                     r.warn.gem = r.warn.gem + 1
                     s.warn.gem = true
                 end
@@ -564,7 +640,7 @@ function gear.compute(g, profs)
                 if def.ench == "offhand" then wantEnch = classID == 2 or inv == 14 end
                 if def.ench == "ranged" then wantEnch = class == "HUNTER" and inv ~= 28 and inv ~= 25 end
                 if slot == 16 or slot == 17 then wantEnch = wantEnch and (classID == 2 or inv == 14) end
-                if wantEnch and (e.ench or 0) == 0 then
+                if wantEnch and ench == 0 and not e.enchWait and not s.enchMisread then
                     s.warn.ench = true
                     r.warn.ench = r.warn.ench + 1
                 end

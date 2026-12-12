@@ -190,25 +190,45 @@ local function num(v, signed)
     if v ~= v or v > 2147483647 or v < (signed and -2147483648 or 0) then return 0 end
     return floor(v)
 end
+-- The one check of a set that came as text - a chat link or a string pasted into the import
+-- box: every number in its place, only slots there are, and no item in a slot the game
+-- would not put it in (where the item is known already: a string made by hand or damaged).
+-- Returns how many items are left and how many were dropped for the wrong slot.
 local function sanitize(plan)
-    local n = 0
+    local n, dropped = 0, 0
+    local defs, items = A.slotDef, A.items
+    if type(plan.gear) ~= "table" then plan.gear = {} end
     for slot, e in pairs(plan.gear) do
-        local id = num(e.id)
-        if id <= 0 then
+        local id = type(e) == "table" and num(e.id) or 0
+        local def = defs and defs[slot]
+        if id <= 0 or (defs and not def) then
             plan.gear[slot] = nil
         else
             e.id, e.ench, e.suffix, e.unique = id, num(e.ench), num(e.suffix, true), num(e.unique, true)
+            e.lvl = num(e.lvl)
+            if type(e.gems) ~= "table" then e.gems = {} end
             for i = 1, 4 do e.gems[i] = num(e.gems[i]) end
+            if e.gemItems ~= nil and type(e.gemItems) ~= "table" then e.gemItems = nil end
             if e.gemItems then
                 for i = 1, 4 do local v = num(e.gemItems[i]); e.gemItems[i] = v > 0 and v or nil end
             end
-            n = n + 1
+            -- the added socket only where there is one to add
+            if e.extra ~= nil then e.extra = (e.extra == true and (not def or def.extra)) and true or nil end
+            local inv
+            if def and items and items.info then inv = select(6, items.info(id)) end
+            if def and inv and inv > 0 and not def.accept[inv] then
+                plan.gear[slot] = nil
+                dropped = dropped + 1
+            else
+                n = n + 1
+            end
         end
     end
     local g = plan.talents and plan.talents.glyphs
     if g then for i = 1, 6 do g[i] = num(g[i]) end end
-    return n
+    return n, dropped
 end
+share.sanitize = sanitize
 
 local function same(s, plan)
     return presets.export({name = "x", gear = s.gear, talents = s.talents, class = s.class})
@@ -218,6 +238,8 @@ end
 -- opens the window with fn, after asking when the plan on screen holds unsaved changes
 local function show(fn, name)
     A.open()
+    -- the planner's own guard: the same question as everywhere a plan is replaced
+    if A.guard then A.guard(fn) return end
     local p = A.state and A.state.plan
     if p and p.dirty then
         A.confirm("«" .. p.name .. "» не сохранен", fn, "Не сохранять", "Отмена")
@@ -231,13 +253,19 @@ local function deliver(text, name, from)
     if #text > MAX_TEXT or not text:find("^AA%d;") then A.print("«" .. name .. "»: это не набор Arim Armory.") return end
     local plan, err, warn = presets.import(text)
     if not plan then A.print("«" .. name .. "»: " .. tostring(err)) return end
-    if sanitize(plan) == 0 and not plan.talents then A.print("«" .. name .. "»: набор пуст.") return end
+    local left, dropped = sanitize(plan)
+    if left == 0 and not plan.talents then A.print("«" .. name .. "»: набор пуст.") return end
+    if dropped > 0 then
+        warn = (warn and (warn .. " ") or "") .. "Пропущено вещей не для своего слота: " .. dropped .. "."
+    end
     -- as with an imported string: another class's set counts with this character's talents
     plan.talents = plan.talents or talents.capture()
     if not from then
         plan.name, plan.source, plan.dirty = name, "draft", true
-        show(function() A.setPlan(plan) end, name)
-        A.print("Ваш набор «" .. name .. "» открыт таким, каким вы им поделились.")
+        show(function()
+            A.setPlan(plan, "открыт набор по ссылке")
+            A.print("Ваш набор «" .. name .. "» открыт таким, каким вы им поделились." .. (warn and (" " .. warn) or ""))
+        end, name)
         return
     end
     local suffix = " (" .. cut(from, 24) .. ")"
@@ -253,7 +281,8 @@ local function deliver(text, name, from)
         end
     end
     s = s or presets.create(plan, full)
-    A.print("Набор «" .. s.name .. "» от " .. from .. " сохранен." .. (warn and (" " .. warn) or ""))
+    A.print("Набор «" .. s.name .. "» от " .. from .. " сохранен." .. (warn and (" " .. warn) or "")
+        .. " Баффы, профессии и расовая способность при расчете - ваши: ссылка их не передает.")
     if InCombatLockdown() then A.print("Он в списке наборов: откройте окно после боя.") return end
     show(function() A.loadPreset(s.id) end, s.name)
 end

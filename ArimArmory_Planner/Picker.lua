@@ -341,10 +341,29 @@ local function build()
             local keep = {}
             if worn then keep[worn.id] = true end
             if e then keep[e.id] = true end
-            local ids, later, waiting, wished, others = items.candidates(P.slot, {armor = A.armorChoice(), text = P.text,
+            local ids, later, waiting, wished, others, note = items.candidates(P.slot, {armor = A.armorChoice(), text = P.text,
                 instance = P.inst, encounter = P.enc, diff = P.diff, stats = pick, wish = wl,
                 ownSets = not A.cdb.otherSets, keep = keep})
             P.total, P.later, P.waiting, P.others = #ids, later, waiting, others
+            -- an id typed in that the lists do not hold: what the game itself says of it
+            if note and note.state ~= "outside" then
+                local text, tip
+                if note.state == "slot" then
+                    text = "#" .. note.id .. " «" .. note.name .. "» - не для слота «" .. def.name .. "»"
+                    tip = "Предмет с таким номером есть, но в этот слот он не надевается."
+                elseif note.state == "loading" then
+                    text = "#" .. note.id .. ": загружаю с сервера..."
+                    tip = "В списках аддона такой вещи нет, спрашиваю сервер. Строка обновится сама."
+                else
+                    text = "#" .. note.id .. ": сервер не знает такого предмета"
+                    tip = "Сервер не ответил на запрос этой вещи. Через минуту можно попробовать еще раз."
+                end
+                data[#data + 1] = {label = text, color = t.c.dim, tip = tip}
+            elseif note then
+                data[#data + 1] = {header = true, label = "Вне списков аддона (найдено по номеру):", color = t.c.dim,
+                    tip = "Списки держат эпические вещи уровня " .. items.MIN_ILVL .. "-" .. items.MAX_ILVL
+                        .. " с русским названием. Эта вещь туда не входит, но по номеру ее можно выбрать."}
+            end
             local hex = wl and items.wishHex() or nil
             for _, id in ipairs(ids) do
                 local name, q, ilvl = items.info(id)
@@ -460,14 +479,18 @@ end
 local function apply(row)
     local slot = P.slot
     if P.mode == "item" then
-        if row.special == "clear" then A.edit(function(p) p.gear[slot] = nil end) return end
+        local slotName = A.slotDef[slot].name
+        if row.special == "clear" then A.edit(function(p) p.gear[slot] = nil end, slotName .. ": снят предмет") return end
         if row.special == "worn" then
             local worn = S.equipped[slot]
-            A.edit(function(p) gear.put(p.gear, slot, items.copy(worn)) end)
+            A.edit(function(p) gear.put(p.gear, slot, items.copy(worn)) end, slotName .. ": возврат надетого")
             return
         end
         if not row.id then return end
         local old = current()
+        -- the item the slot holds already: nothing to do. A new entry would lose what a
+        -- link gave it and the list does not know (random suffix, unique id, level)
+        if old and old.id == row.id then return end
         local new = {id = row.id, ench = 0, gems = {0, 0, 0, 0}, suffix = 0, unique = 0, lvl = 0}
         if old then
             -- keep what still fits: the enchant if the new item takes it, the gems in its sockets
@@ -488,14 +511,28 @@ local function apply(row)
             gear.refitGems(new)
         end
         items.request(row.id)
-        A.edit(function(p) gear.put(p.gear, slot, new) end)
+        A.edit(function(p) gear.put(p.gear, slot, new) end, slotName .. ": новый предмет")
     elseif P.mode == "ench" then
         local id = row.special == "noench" and 0 or (row.ench and row.ench.id)
         if not id then return end
-        A.edit(function(p) if p.gear[slot] then p.gear[slot].ench = id end end)
+        if not current() then return end
+        A.edit(function(p)
+            local e = p.gear[slot]
+            -- chosen by hand: no longer "not read"
+            if e then e.ench = id; e.enchWait = nil end
+        end, A.slotDef[slot].name .. (id == 0 and ": убраны чары" or ": чары"))
     elseif P.mode == "gem" then
         local id = row.special == "nogem" and 0 or (row.gem and row.gem.ench)
         if not id then return end
+        -- The socket must be there: the list may have been opened for the item the slot held
+        -- before. A gem written past the item's sockets would count as a socket the server
+        -- added (gear.compute) - stats out of nothing.
+        local info = S.res and S.res.slots[slot]
+        if not current() or not info or info.entry.id ~= current().id or not (info.sockets and info.sockets[P.socket]) then
+            A.print("У предмета в этом слоте нет такого гнезда.")
+            A.closePicker()
+            return
+        end
         local itemID = row.gem and row.gem.id
         -- the version this realm gives, as known now (the row may be older than the data)
         local ver, guess
@@ -505,14 +542,15 @@ local function apply(row)
         -- one is known and differs (Sirus keeps several per gem)
         local cur = itemID and items.socketGem(current(), P.socket)
         if cur and cur.id == itemID and (guess or cur.ench == id or not D.gemVar[itemID]) then return end
+        local socket = P.socket
         A.edit(function(p)
             local e = p.gear[slot]
             if not e then return end
-            e.gems[P.socket] = id
+            e.gems[socket] = id
             -- which gem item it is, for its icon (the link keeps only the enchant)
             e.gemItems = e.gemItems or {}
-            e.gemItems[P.socket] = itemID
-        end)
+            e.gemItems[socket] = itemID
+        end, A.slotDef[slot].name .. (id == 0 and ": убран камень" or ": камень"))
     end
 end
 
@@ -815,6 +853,8 @@ local function showFilters()
         filters.boss:Show(); filters.boss:Set(P.enc or "all")
         filters.boss:SetOn(P.inst ~= nil and P.inst ~= "none")
         filters.diff:Show(); filters.diff:Set(P.diff or 0)
+        local src = P.inst and P.inst ~= "none" and items.instances[P.inst]
+        filters.diff:SetOn(P.inst ~= "none" and not (src and not src.raid))
         if not armorSlot then
             filters.noArmor:Show()
         end
@@ -1020,6 +1060,9 @@ local function create()
     filters.inst = ui.listPicker(f, 150, instanceOptions, function(key)
         P.inst = key ~= "all" and key or nil
         P.enc = nil
+        -- the difficulties are raid modes: a dungeon and "not from the journal" have none
+        local info = P.inst and P.inst ~= "none" and items.instances[P.inst]
+        if P.inst == "none" or (info and not info.raid) then P.diff = nil end
         A.fillPicker()
         showFilters()
     end, {rows = 16, listWidth = 260})
@@ -1125,11 +1168,15 @@ local function create()
         r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
         r:SetScript("OnClick", function(self, button)
             if not self.row then return end
-            if button == "RightButton" and self.row.id then
+            -- Shift and a click (either button) on an item links it to the chat, as everywhere
+            -- in the game. The right button alone does nothing on any row: only the left one
+            -- applies (before, it fell through and applied enchants, gems and «Снять предмет»).
+            if IsModifiedClick("CHATLINK") and self.row.id then
                 local _, link = GetItemInfo(self.row.id)
-                if link and IsModifiedClick("CHATLINK") then A.linkToChat(link) end
+                if link then A.linkToChat(link) end
                 return
             end
+            if button == "RightButton" then return end
             if IsModifiedClick("DRESSUP") and self.row.id then
                 local _, link = GetItemInfo(self.row.id)
                 if link then DressUpItemLink(link) end
@@ -1176,7 +1223,19 @@ local function create()
     -- the main window changed size: the side with room may have changed too
     A.listen("SCALE_CHANGED", function() if f:IsShown() then place() end end)
     -- the plan changed: chosen marks and socket colours follow
-    A.views.picker = {paint = function() if f:IsShown() then A.fillPicker(true) end end}
+    A.views.picker = {paint = function()
+        if not f:IsShown() then return end
+        -- the item the list was opened for went, or the socket did (another item was put in)
+        if P.mode ~= "item" then
+            if not (S.plan and S.plan.gear[P.slot]) then A.closePicker() return end
+            local info = S.res and S.res.slots[P.slot]
+            if P.mode == "gem" and info and not info.loading and info.sockets and not info.sockets[P.socket] then
+                A.closePicker()
+                return
+            end
+        end
+        A.fillPicker(true)
+    end}
     -- future content shown or hidden in the settings: the items, enchants and gems follow at once
     A.listen("SETTINGS_CHANGED", function(key) if key == "showFuture" and f:IsShown() then A.fillPicker() end end)
 end
@@ -1187,7 +1246,8 @@ function A.openPicker(mode, slot, socket)
     if (mode == "ench" or mode == "gem") and not (S.plan and S.plan.gear[slot]) then
         mode = "item"
     end
-    local same = f:IsShown() and P.mode == mode and P.slot == slot and P.socket == socket
+    -- (the socket is kept as a number: nil is socket 1 on both sides of the comparison)
+    local same = f:IsShown() and P.mode == mode and P.slot == slot and (P.socket or 1) == (socket or 1)
     P.mode, P.slot, P.socket = mode, slot, socket or 1
     if not same then
         P.text = ""
