@@ -160,18 +160,43 @@ end)
 ---------------------------------------------------------------- players inspected this session
 local inspected = {}
 -- A.loadUnit hands over what it read; the plan made from it may be edited, so a copy stays here
-function compare.remember(unit, g, snap)
+function compare.remember(unit, g, snap, unread)
     local name = UnitName(unit)
     if not name or not g then return end
     local _, class = UnitClass(unit)
     for i = #inspected, 1, -1 do if inspected[i].name == name then table.remove(inspected, i) end end
     table.insert(inspected, 1, {name = name, class = class, gear = gear.copy(g), talents = talents.copy(snap),
+        guid = UnitGUID(unit), unread = A.copyUnread(unread),
         sameClass = class == A.class() and snap ~= nil})
     inspected[MAX_INSPECTED + 1] = nil
 end
 
 local function inspectedByName(name)
     for _, i in ipairs(inspected) do if i.name == name then return i end end
+end
+
+-- Reopen a copy of the same six session snapshots used by the Compare tab.
+-- Do not create a saved preset or initiate a new inspection.
+function compare.appendRecent(opts, active)
+    local added = false
+    for _, entry in ipairs(inspected) do
+        -- The unedited current inspection already has its own row.
+        if not (active and active.foreign and not active.presetId and not active.edited
+            and active.guid and active.guid == entry.guid) then
+            if not added then
+                opts[#opts + 1] = {header = true, label = "Недавние персонажи"}
+                added = true
+            end
+            opts[#opts + 1] = {key = "insp:" .. entry.name, label = entry.name .. " (не сохранён)"}
+        end
+    end
+end
+function compare.recentPlan(name)
+    local e = inspectedByName(name)
+    if not e then return end
+    return {name = e.name, guid = e.guid, class = e.class, gear = gear.copy(e.gear),
+        talents = talents.copy(e.talents), sameClass = e.sameClass, unread = A.copyUnread(e.unread),
+        foreign = true, source = "draft", dirty = true}
 end
 
 ---------------------------------------------------------------- sources
@@ -255,7 +280,7 @@ local function resolve(key)
     elseif kind == "insp" then
         local i = inspectedByName(id)
         if i then
-            return {key = key, kind = "insp", name = i.name .. " (осмотр)", short = i.name, class = i.class, gear = i.gear,
+            return {key = key, kind = "insp", name = i.name, short = i.name, class = i.class, gear = i.gear,
                 tal = i.sameClass and i.talents or S.liveTalents, treeOk = i.sameClass, foreign = true}
         end
     end

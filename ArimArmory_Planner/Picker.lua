@@ -13,8 +13,9 @@ local PW, PH = 380, 624
 local ROW_H, ROWS = 24, 19
 local LIST_TOP = 124
 -- the gem chooser is narrower and denser: short names, stat ticks above the list
-local GEM_W, GEM_ROW_H, GEM_ROWS, GEM_TOP = 310, 20, 22, 144
-local GEM_LABEL_W, GEM_FILTER_W = 118, 128
+local GEM_W, GEM_ROW_H, GEM_ROWS, GEM_TOP = 350, 20, 21, 164
+local GEM_COLS = 4
+local GEM_LABEL_W, GEM_FILTER_W = 134, 128
 
 local P = {}           -- mode, slot, socket, data, offset, text
 local f, list, search, filters, title, countText
@@ -40,8 +41,15 @@ local ITEM_STATS = {
 local ITEM_STAT_W = 140          -- its button, right of the search
 local POP_COL, POP_ROWS = 132, 10
 -- the stats ticked for this character ({[stat] = true}), or nil when none is
+-- The two trinket slots start unfiltered whenever a new one is opened.
+-- They get scratch state, so no reset action can wipe the main gear filter.
+local function itemStatStore()
+    if P.slot == 13 or P.slot == 14 then return P end
+    return A.cdb
+end
 local function itemPick()
-    local c = A.cdb and A.cdb.itemStats
+    local store = itemStatStore()
+    local c = store and store.itemStats
     if type(c) ~= "table" then return nil end
     local out
     for _, s in ipairs(ITEM_STATS) do
@@ -148,19 +156,19 @@ local GEM_FILTERS = {
     {"prismatic", "Радужные"}, {"black", "ЧБ и ЗЧБ"}, {"meta", "Особые"},
 }
 local COLOR_MASK = {red = 2, yellow = 4, blue = 8, purple = 10, orange = 6, green = 12, prismatic = 14, meta = 1}
--- the ticks above the gem list, five to a line: a gem is listed when it gives every
--- ticked stat (one tick: pure and mixed gems with it). {stat, tick caption, tooltip}
+-- Four columns, five rows. The labels here are specific to the gem picker.
 local GEM_STATS = {
-    {"str", "Сила", "Сила"}, {"agi", "Ловк.", "Ловкость"}, {"int", "Инт.", "Интеллект"}, {"spi", "Дух", "Дух"},
-    {"sta", "Вын.", "Выносливость"},
-    {"ap", "АП", "Сила атаки"}, {"sp", "СПД", "Сила заклинаний"}, {"crit", "Крит", "Рейтинг критического удара"},
-    {"hit", "Метк.", "Рейтинг меткости"}, {"haste", "Скор.", "Рейтинг скорости"},
-    {"exp", "Маст.", "Рейтинг мастерства"}, {"arp", "РПБ", "Рейтинг пробивания брони"},
-    {"spen", "Прон.", "Проникающая способность заклинаний"}, {"mp5", "МП5", "Мана каждые 5 секунд"},
-    {"resil", "Уст.", "Рейтинг устойчивости"},
-    {"def", "Защ.", "Рейтинг защиты"}, {"dodge", "Укл.", "Рейтинг уклонения"}, {"parry", "Пар.", "Рейтинг парирования"},
-    {"block", "Блок", "Рейтинг блокирования"}, {"bv", "Щит", "Показатель блокирования щитом"},
+    {"str", "Сила", "Сила"}, {"agi", "Ловк.", "Ловкость"}, {"int", "Интел.", "Интеллект"}, {"spi", "Дух", "Дух"},
+    {"sta", "Выносл.", "Выносливость"}, {"ap", "АП", "Сила атаки"}, {"sp", "СПД", "Сила заклинаний"}, {"mp5", "МП5", "Мана каждые 5 секунд"},
+    {"crit", "Крит", "Рейтинг критического удара"}, {"haste", "Хаст", "Рейтинг скорости"},
+    {"hit", "Метк.", "Рейтинг меткости"}, {"exp", "Маст.", "Рейтинг мастерства"},
+    {"arp", "РПБ", "Рейтинг пробивания брони"}, {"spen", "Проник.", "Проникающая способность заклинаний"},
+    {"resil", "Рес", "Рейтинг устойчивости"}, {"def", "Защита", "Рейтинг защиты"},
+    {"dodge", "Уклон.", "Рейтинг уклонения"}, {"parry", "Парир.", "Рейтинг парирования"},
+    {"block", "Р. блок", "Рейтинг блокирования"}, {"bv", "П. щит", "Показатель блокирования щитом"},
 }
+local GEM_LABELS = {}
+for _, s in ipairs(GEM_STATS) do GEM_LABELS[s[1]] = s[2] end
 -- normal gems first, the black diamonds after them, the charged ones last
 local GEM_GROUP = {black = 2, charged = 3}
 -- words a search also finds a gem by
@@ -237,7 +245,7 @@ end
 
 -- what a search looks through besides the name: the bonus text, the short stats, the kind
 local function gemHay(g)
-    if not g.hay then g.hay = (g.text or "") .. " " .. stats.short(g.stats) .. " " .. (KIND_WORDS[g.kind] or "") end
+    if not g.hay then g.hay = (g.text or "") .. " " .. stats.short(g.stats, GEM_LABELS) .. " " .. stats.short(g.stats) .. " " .. (KIND_WORDS[g.kind] or "") end
     return g.hay
 end
 
@@ -279,7 +287,7 @@ local function gemList()
     local inSocket = items.socketGem(S.plan and S.plan.gear[P.slot], P.socket)
     local out, hidden, avail, later, closed, combo = {}, {}, {}, 0, 0, false
     for _, id in ipairs(items.gemList) do
-        local g = items.gemItem(id)
+        local g = items.gemItem(id, nil, true)
         -- the gem in the socket is listed (and marked) whatever its quality or kind
         local mine = inSocket ~= nil and inSocket.id == id
         if g and g.name and (mine or items.gemListed(g)) then
@@ -316,6 +324,7 @@ end
 ---------------------------------------------------------------- data for the list
 local function current() return S.plan and S.plan.gear[P.slot] end
 
+local filterState, resetFilters      -- what is set in the list shown, back to the defaults (below)
 local function build()
     local t = A.theme
     local data = {}
@@ -341,14 +350,20 @@ local function build()
             local keep = {}
             if worn then keep[worn.id] = true end
             if e then keep[e.id] = true end
-            local ids, later, waiting, wished, others, note = items.candidates(P.slot, {armor = A.armorChoice(), text = P.text,
+            -- what is not out yet is listed, under a caption, when a search asks for it (as for
+            -- enchants and gems) or after a click on its count under the list
+            local words = A.searchWords(P.text or "")
+            local ids, later, waiting, wished, others, note, held, keyed = items.candidates(P.slot, {armor = A.armorChoice(), text = P.text,
                 instance = P.inst, encounter = P.enc, diff = P.diff, stats = pick, wish = wl,
-                ownSets = not A.cdb.otherSets, keep = keep})
+                ownSets = not A.cdb.otherSets, keep = keep, held = words ~= nil or P.showHeld})
             P.total, P.later, P.waiting, P.others = #ids, later, waiting, others
             -- an id typed in that the lists do not hold: what the game itself says of it
             if note and note.state ~= "outside" then
                 local text, tip
-                if note.state == "slot" then
+                if note.state == "keys" then
+                    text = "Вещь из ключей: они скрыты. Показать"
+                    tip = items.keyWarning
+                elseif note.state == "slot" then
                     text = "#" .. note.id .. " «" .. note.name .. "» - не для слота «" .. def.name .. "»"
                     tip = "Предмет с таким номером есть, но в этот слот он не надевается."
                 elseif note.state == "loading" then
@@ -358,19 +373,31 @@ local function build()
                     text = "#" .. note.id .. ": сервер не знает такого предмета"
                     tip = "Сервер не ответил на запрос этой вещи. Через минуту можно попробовать еще раз."
                 end
-                data[#data + 1] = {label = text, color = t.c.dim, tip = tip}
+                data[#data + 1] = {label = text, color = note.state == "keys" and t.c.accent or t.c.dim, tip = tip,
+                    act = note.state == "keys" and function() A.setOpt("showKeys", true) end or nil}
             elseif note then
                 data[#data + 1] = {header = true, label = "Вне списков аддона (найдено по номеру):", color = t.c.dim,
-                    tip = "Списки держат эпические вещи уровня " .. items.MIN_ILVL .. "-" .. items.MAX_ILVL
+                    tip = "В списке эпические вещи от уровня " .. items.MIN_ILVL
                         .. " с русским названием. Эта вещь туда не входит, но по номеру ее можно выбрать."}
             end
             local hex = wl and items.wishHex() or nil
-            for _, id in ipairs(ids) do
-                local name, q, ilvl = items.info(id)
-                data[#data + 1] = {id = id, label = name, color = A.qualityHex(q), right = ilvl and tostring(ilvl) or "",
-                    chosen = e and e.id == id, wish = wished[id], wishHex = hex}
+            -- the item of the other slot of a pair (rings, trinkets, weapons) says where it is
+            local pair = gear.PAIR[P.slot]
+            local beside = pair and S.plan.gear[pair]
+            local function add(id, isHeld)
+                local name, q, ilvl = items.summary(id)
+                local keyItem = items.isKeystone(id, name)
+                local label = name
+                if beside and beside.id == id then label = (name or "?") .. "  |cff" .. t.c.dim .. "(" .. A.slotDef[pair].name .. ")|r" end
+                data[#data + 1] = {id = id, label = label, color = isHeld and t.c.dim or A.qualityHex(q), keyItem = keyItem,
+                    right = keyItem and ("М+ " .. tostring(ilvl or "?")) or (ilvl and tostring(ilvl) or ""),
+                    chosen = e and e.id == id, wish = wished[id], wishHex = hex, held = isHeld or nil}
             end
-            if not ids[1] and pick then
+            -- found by its number or wished: listed though not out yet, and marked so
+            for _, id in ipairs(ids) do add(id, (tonumber(P.text or "") == id or wished[id] ~= nil) and items.releaseText(id) ~= nil) end
+            local keyRow = keyed > 0 and {label = "Еще в ключах: " .. A.num(keyed) .. ". Показать вещи из ключей", color = t.c.accent,
+                tip = items.keyWarning, act = function() A.setOpt("showKeys", true) end} or nil
+            if not ids[1] and pick and not note then
                 if waiting > 0 then
                     data[#data + 1] = {label = "Загружаю характеристики вещей...", color = t.c.dim,
                         tip = "Данные вещей приходят с сервера понемногу, список дополнится сам."}
@@ -378,6 +405,29 @@ local function build()
                     data[#data + 1] = {label = "Нет вещей со всеми: " .. itemPickText(pick), color = t.c.dim,
                         tip = "Ни одна вещь под эти фильтры не дает сразу все отмеченные характеристики. Снимите лишние отметки."}
                 end
+            elseif not ids[1] and not held[1] and not note then
+                data[#data + 1] = {label = "Ничего не найдено", color = t.c.dim,
+                    tip = later > 0 and "Под эти фильтры есть только вещи, которых на вашем мире еще нет." or nil}
+            end
+            -- an empty list names what empties it and undoes that with one click
+            if not ids[1] and not note then
+                if later > 0 and not held[1] then
+                    data[#data + 1] = {label = "Еще не вышли: " .. A.num(later) .. ". Показать", color = t.c.accent,
+                        act = function() P.showHeld = true; A.fillPicker() end}
+                end
+                if keyRow then data[#data + 1] = keyRow end
+                local set = filterState()
+                if set[1] then
+                    data[#data + 1] = {label = "Сбросить поиск и фильтры", color = t.c.accent, tip = "Сейчас:\n- " .. table.concat(set, "\n- "),
+                        act = resetFilters}
+                end
+            elseif keyRow and words and not note then
+                data[#data + 1] = keyRow
+            end
+            if held[1] then
+                data[#data + 1] = {header = true, label = "Еще не вышли или не подтверждены:", color = t.c.dim,
+                    tip = "Их пока неоткуда получить: рейд закрыт, ключи и торговцы таких вещей не дают. Почему скрыта вещь, сказано в ее подсказке."}
+                for _, id in ipairs(held) do add(id, true) end
             end
         end
     elseif P.mode == "ench" then
@@ -390,7 +440,7 @@ local function build()
         -- values ("46" finds +46, not the armor kit #46)
         local textId = text:find("^%d%d%d%d+$") and tonumber(text)
         local laterSet = D.enchLater
-        local future, wornStage = A.opt("showFuture") == true, laterWorn(laterSet)
+        local wornStage = laterWorn(laterSet)
         local n, held, later = 0, {}, 0
         for _, x in ipairs(enchantList(e)) do
             local mine = x.skill == 0 or A.buffs.hasProf(x.skill)
@@ -400,15 +450,15 @@ local function build()
             -- short as there: "СПД", "Метк."), the bonus text and the profession
             if ok and words then
                 ok = (textId and (x.id == textId or x.spell == textId))
-                    or A.searchHit(words, x.name, x.text .. " " .. stats.short(x.stats) .. " " .. (prof or ""))
+                    or A.searchHit(words, x.name, x.text .. " " .. stats.short(x.stats) .. " " .. (prof or "") .. (A.isEmbroidery(x.id) and " прок" or ""))
             end
             if ok then
                 local label = x.name
                 if prof then label = label .. "  |cff" .. (mine and t.c.dim or t.c.warn) .. "(" .. prof .. ")|r" end
-                local row = {ench = x, label = label, color = mine and t.c.ink or t.c.dim, right = stats.short(x.stats),
+                local row = {ench = x, label = label, color = mine and t.c.ink or t.c.dim, right = A.isEmbroidery(x.id) and "Прок" or stats.short(x.stats),
                     chosen = e.ench == x.id, icon = x.spell and select(3, GetSpellInfo(x.spell)) or nil}
                 -- not out yet: held back (the one on the item stays); a search lists it under a caption
-                if x.later and not future and (x.stage or 1) > wornStage and not row.chosen then
+                if x.later and (x.stage or 1) > wornStage and not row.chosen then
                     if words then held[#held + 1] = row else later = later + 1 end
                 else
                     n = n + 1
@@ -444,9 +494,9 @@ local function build()
                 local label, short = g.name .. tag, gemShortName(g) .. tag
                 -- the narrow row has no room for the profession: the gem's tooltip names it
                 if g.skill and gear.PROF_NAME[g.skill] then label = label .. "  |cff" .. t.c.dim .. "(" .. gear.PROF_NAME[g.skill] .. ")|r" end
-                local st = stats.short(g.stats)
+                local st = stats.short(g.stats, GEM_LABELS)
                 data[#data + 1] = {gem = g, label = label, short = short, color = A.qualityHex(g.quality), icon = g.icon,
-                    right = st ~= "" and st or (g.text or ""), chosen = inSocket ~= nil and inSocket.id == g.id,
+                    right = (g.guess and "~" or "") .. (st ~= "" and st or (g.text or "")), chosen = inSocket ~= nil and inSocket.id == g.id,
                     fav = items.favGem(g.id)}
             end
             for _, g in ipairs(shown) do add(g) end
@@ -476,14 +526,22 @@ local function build()
 end
 
 ---------------------------------------------------------------- applying a choice
+-- the other hand emptied by a two-hander (gear.put): the chat says what went
+function A.tellGone(slot, gone)
+    if not gone then return end
+    A.print("Снято: " .. (items.name(gone.id) or ("#" .. gone.id)) .. ". С двуручным оружием вторая рука занята"
+        .. (A.class() == "WARRIOR" and " (в талантах набора нет «Хватки титана»)" or "") .. ".")
+end
 local function apply(row)
     local slot = P.slot
+    if row.act then row.act() return end
     if P.mode == "item" then
         local slotName = A.slotDef[slot].name
         if row.special == "clear" then A.edit(function(p) p.gear[slot] = nil end, slotName .. ": снят предмет") return end
         if row.special == "worn" then
-            local worn = S.equipped[slot]
-            A.edit(function(p) gear.put(p.gear, slot, items.copy(worn)) end, slotName .. ": возврат надетого")
+            local worn, gone = S.equipped[slot], nil
+            A.edit(function(p) gone = gear.put(p.gear, slot, items.copy(worn)) end, slotName .. ": возврат надетого")
+            A.tellGone(slot, gone)
             return
         end
         if not row.id then return end
@@ -491,6 +549,14 @@ local function apply(row)
         -- the item the slot holds already: nothing to do. A new entry would lose what a
         -- link gave it and the list does not know (random suffix, unique id, level)
         if old and old.id == row.id then return end
+        -- a unique item worn in the other slot of the pair changes places with this one's,
+        -- as in the game: a second one could not be worn
+        local pair = gear.PAIR[slot]
+        local beside = pair and S.plan.gear[pair]
+        if beside and beside.id == row.id and gear.clash(beside, {id = row.id, gems = {0, 0, 0, 0}}) then
+            A.edit(function(p) p.gear[slot], p.gear[pair] = p.gear[pair], p.gear[slot] end, "обмен: " .. slotName .. " и " .. A.slotDef[pair].name)
+            return
+        end
         local new = {id = row.id, ench = 0, gems = {0, 0, 0, 0}, suffix = 0, unique = 0, lvl = 0}
         if old then
             -- keep what still fits: the enchant if the new item takes it, the gems in its sockets
@@ -511,11 +577,15 @@ local function apply(row)
             gear.refitGems(new)
         end
         items.request(row.id)
-        A.edit(function(p) gear.put(p.gear, slot, new) end, slotName .. ": новый предмет")
+        local gone
+        A.edit(function(p) gone = gear.put(p.gear, slot, new) end, slotName .. ": новый предмет")
+        A.tellGone(slot, gone)
     elseif P.mode == "ench" then
         local id = row.special == "noench" and 0 or (row.ench and row.ench.id)
         if not id then return end
-        if not current() then return end
+        local now = current()
+        -- the enchant it has already (or none, and none chosen): nothing to do
+        if not now or ((now.ench or 0) == id and not now.enchWait) then return end
         A.edit(function(p)
             local e = p.gear[slot]
             -- chosen by hand: no longer "not read"
@@ -543,6 +613,7 @@ local function apply(row)
         local cur = itemID and items.socketGem(current(), P.socket)
         if cur and cur.id == itemID and (guess or cur.ench == id or not D.gemVar[itemID]) then return end
         local socket = P.socket
+        if id == 0 and (current().gems[socket] or 0) == 0 then return end
         A.edit(function(p)
             local e = p.gear[slot]
             if not e then return end
@@ -575,6 +646,7 @@ local function rowTip(self)
     elseif r.gem then
         GameTooltip:SetHyperlink("item:" .. r.gem.id)
         items.request(r.gem.id)
+        if r.gem.guess then GameTooltip:AddLine("~ Версия камня пока не подтверждена. Значения предварительные.", 1, .78, .35, true) end
         if r.gem.meta then
             local rule = gear.metaRule(r.gem)
             if rule then GameTooltip:AddLine("Нужно: " .. rule, .82, .86, .89, true) end
@@ -589,6 +661,7 @@ local function rowTip(self)
         local x = r.ench
         if x.spell then GameTooltip:SetHyperlink("spell:" .. x.spell) else GameTooltip:SetText(x.name) end
         GameTooltip:AddLine(x.text, .25, 1, .25, true)
+        if A.isEmbroidery(x.id) then GameTooltip:AddLine("Прок. Постоянного бонуса к духу нет.", 1, .8, .35, true) end
         if x.later then
             GameTooltip:AddLine(x.stage == 2 and "Еще не вышли: предмета с этими чарами в игре пока нет."
                 or "Еще не вышли: материалы или предмет следующего обновления.", 1, .5, .3, true)
@@ -640,7 +713,7 @@ local function paintRows()
                 -- items: the level, then the wishlist star at the end of the row
                 local itemRow = P.mode == "item" and row.id ~= nil
                 r.right:SetPoint("RIGHT", r, "RIGHT", itemRow and -18 or -2, 0)
-                local rightW = (row.right and row.right ~= "") and (P.mode == "item" and 36 or 150) or 0
+                local rightW = (row.right and row.right ~= "") and (P.mode == "item" and (row.keyItem and 65 or 36) or 150) or 0
                 r.right:SetWidth(rightW)
                 r.label:SetWidth(PW - 40 - rightW - pad - (itemRow and 16 or 0))
                 if itemRow then
@@ -678,12 +751,10 @@ local function paintRows()
     list.bar:Update(P.offset, rows, #data)
     if P.total then
         local text = "Найдено: " .. A.num(P.total)
-        -- what is held back as not out yet on this realm (the option showFuture shows it);
-        -- enchants have no item level to tell
+        -- what is held back as not out yet on this realm: a click lists it (items)
         local notes = {}
         if (P.later or 0) > 0 then
-            local cap = P.mode ~= "ench" and items.progressCap()
-            notes[#notes + 1] = "не вышли: " .. A.num(P.later) .. (cap and (", ур. до " .. cap) or "")
+            notes[#notes + 1] = (P.mode == "item" and ("|cff" .. t.c.accent) or "") .. "еще не вышли: " .. A.num(P.later) .. (P.mode == "item" and "|r" or "")
         end
         -- items whose data is still on the way (the stat filter, a set not read yet)
         if (P.waiting or 0) > 0 then notes[#notes + 1] = "загрузка: " .. A.num(P.waiting) end
@@ -694,6 +765,7 @@ local function paintRows()
     else
         countText:SetText("")
     end
+    f.count:SetWidth(max(1, countText:GetStringWidth() or 1))
 end
 
 -- the stat ticks: dimmed when no shown gem gives the stat (a ticked one stays usable)
@@ -770,20 +842,22 @@ local function paintStatButton()
     b:SetLabel(pick and itemPickText(pick) or "Статы: любые")
     b.tipBody = (pick and ("Отмечено: " .. itemPickText(pick, true) .. ".\n") or "")
         .. "Только вещи, где есть все отмеченные характеристики (свои, без камней, чар и эффектов). "
+        .. (itemStatStore() == P and "Для аксессуаров фильтр временный. Выбор для остальных вещей сохранён. " or "")
         .. "Правый щелчок - снять отметки."
     if statPop and statPop:IsShown() then statPop:Refresh() end
 end
 
 local function setItemStat(key, on)
-    local pick = A.cdb.itemStats
-    if type(pick) ~= "table" then pick = {}; A.cdb.itemStats = pick end
+    local store = itemStatStore()
+    local pick = store.itemStats
+    if type(pick) ~= "table" then pick = {}; store.itemStats = pick end
     pick[key] = on and true or nil
-    if not next(pick) then A.cdb.itemStats = nil end
+    if not next(pick) then store.itemStats = nil end
     paintStatButton()
     A.fillPicker()
 end
 local function clearItemStats()
-    A.cdb.itemStats = nil
+    itemStatStore().itemStats = nil
     paintStatButton()
     A.fillPicker()
 end
@@ -838,6 +912,7 @@ local function showFilters()
     for _, w in pairs(filters) do w:Hide() end
     if P.mode ~= "item" and statPop then statPop:Hide() end
     if P.mode == "item" then
+        filters.keys:Set(A.opt("showKeys")); filters.keys:Show()
         filters.stats:Show()
         paintStatButton()
         local def = A.slotDef[P.slot]
@@ -883,7 +958,7 @@ end
 
 -- What is set now in the list shown, in words (none: all as by default). Only what
 -- narrows this list counts: the armor types in an armor slot, the source for items.
-local function filterState()
+filterState = function()
     local out = {}
     local text = (P.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
     if text ~= "" then out[#out + 1] = "поиск «" .. text .. "»" end
@@ -904,6 +979,7 @@ local function filterState()
             for _, d in ipairs(DIFFS) do if d[1] == P.diff then out[#out + 1] = "сложность: " .. d[2] end end
         end
         if A.cdb.otherSets then out[#out + 1] = "чужие сеты показаны" end
+        if P.showHeld then out[#out + 1] = "еще не вышедшие показаны" end
     elseif P.mode == "ench" then
         if A.cdb.onlyMine then out[#out + 1] = "скрыты чары чужих профессий" end
     elseif P.mode == "gem" then
@@ -919,15 +995,15 @@ end
 -- The search and every filter of the list shown back to the defaults: items - no stats,
 -- the class's own armor type (armor slots), any source, boss and difficulty, other
 -- classes' sets hidden; enchants - every profession; gems - those that fit the socket.
-local function resetFilters()
+resetFilters = function()
     if P.timer then A.cancel(P.timer); P.timer = nil end
     P.text = ""
     search:SetText("")
     search:ClearFocus()
     if P.mode == "item" then
-        A.cdb.itemStats = nil
+        itemStatStore().itemStats = nil
         if armorSlot() then A.cdb.armor = nil end
-        P.inst, P.enc, P.diff = nil, nil, nil
+        P.inst, P.enc, P.diff, P.showHeld = nil, nil, nil, nil
         A.cdb.otherSets = nil
     elseif P.mode == "ench" then
         A.cdb.onlyMine = nil
@@ -962,7 +1038,7 @@ local function layout(mode)
     P.shape = shape
     local w = gem and GEM_W or PW
     f:SetWidth(w)
-    title:SetWidth(w - 50)
+    title:SetWidth(w - (mode == "item" and 153 or 50))
     -- the reset button sits right of the search in every mode
     search:SetWidth((gem and (w - 28 - GEM_FILTER_W) or mode == "item" and (w - 28 - ITEM_STAT_W) or (w - 24)) - RESET_W)
     list:ClearAllPoints()
@@ -1033,6 +1109,10 @@ local function create()
     ui.tip(resetBtn, "Сбросить фильтры", "")
 
     filters = {}
+    filters.keys = ui.check(f, "Ключи М+", function(v) A.setOpt("showKeys", v) end)
+    filters.keys:SetPoint("TOPRIGHT", f, "TOPRIGHT", -37, -9)
+    filters.keys:SetWidth(99)
+    ui.tip(filters.keys, "Вещи из ключей", items.keyWarning)
     -- the armor types side by side, close together: the row keeps room on the right
     -- for the tick of other classes' sets
     for i, a in ipairs(ARMOR_NAMES) do
@@ -1101,7 +1181,7 @@ local function create()
     -- the gem chooser: colours beside the search, the stat ticks under it
     filters.color = ui.dropdown(f, GEM_FILTER_W, GEM_FILTERS, function(v) P.gemFilter = v; A.fillPicker() end)
     filters.color:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -42)
-    local cellW = (GEM_W - 40) / 5
+    local cellW = floor((GEM_W - 40) / GEM_COLS)
     for i, s in ipairs(GEM_STATS) do
         local c = ui.check(f, s[2], function(v)
             local pick = A.cdb.gemStats
@@ -1109,10 +1189,10 @@ local function create()
             pick[s[1]] = v or nil
             A.fillPicker()
         end)
-        -- the small font: five ticks to a line leave each caption some 33 pixels
+        -- 77 pixels per checkbox including the label.
         if A.fonts then c.label:SetFontObject(A.fonts.small) end
         c:SetWidth(cellW)
-        c:SetPoint("TOPLEFT", f, "TOPLEFT", 12 + ((i - 1) % 5) * cellW, -68 - floor((i - 1) / 5) * 18)
+        c:SetPoint("TOPLEFT", f, "TOPLEFT", 12 + ((i - 1) % GEM_COLS) * cellW, -68 - floor((i - 1) / GEM_COLS) * 18)
         ui.tip(c, s[3], "Камни с этой характеристикой, и смешанные с ней тоже. Несколько отметок: только камни со всеми отмеченными.")
         filters["stat" .. i] = c
     end
@@ -1197,8 +1277,34 @@ local function create()
     list.bar:SetPoint("TOPRIGHT", list, "TOPRIGHT", 6, 0)
     list.bar:SetHeight(ROWS * ROW_H)
 
-    countText = ui.text(f, "small")
-    countText:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 12)
+    -- the count: its tooltip says what the realm gives now, a click lists what it does not yet
+    f.count = CreateFrame("Button", nil, f)
+    f.count:SetHeight(16); f.count:SetWidth(1)
+    f.count:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 9)
+    countText = ui.text(f.count, "small")
+    countText:SetPoint("LEFT", f.count, "LEFT", 0, 0)
+    f.count.text = countText
+    f.count:SetScript("OnClick", function()
+        if P.mode ~= "item" or not (P.showHeld or (P.later or 0) > 0) then return end
+        P.showHeld = not P.showHeld or nil
+        PlaySound(P.showHeld and "igMainMenuOptionCheckBoxOn" or "igMainMenuOptionCheckBoxOff")
+        A.fillPicker()
+        -- down to them: they come after everything that is out
+        if P.showHeld then
+            for i, row in ipairs(P.data) do if row.held then P.offset = max(0, i - 2); paintRows() break end end
+        end
+    end)
+    f.count:SetScript("OnEnter", function(self)
+        if P.mode ~= "item" or not items.indexReady() then return end
+        GameTooltip:SetOwner(self, "ANCHOR_TOPLEFT")
+        GameTooltip:SetText("Что вышло на вашем мире")
+        for _, line in ipairs(items.releaseSummary()) do GameTooltip:AddLine(line, .82, .86, .89, true) end
+        if P.showHeld or (P.later or 0) > 0 then
+            GameTooltip:AddLine(P.showHeld and "Щелчок - снова скрыть то, что не вышло." or "Щелчок - показать в конце списка то, что еще не вышло.", .6, .6, .6, true)
+        end
+        GameTooltip:Show()
+    end)
+    f.count:SetScript("OnLeave", function() GameTooltip:Hide() end)
     local hint = ui.text(f, "small")
     hint:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
     hint:SetJustifyH("RIGHT")
@@ -1236,8 +1342,15 @@ local function create()
         end
         A.fillPicker(true)
     end}
-    -- future content shown or hidden in the settings: the items, enchants and gems follow at once
-    A.listen("SETTINGS_CHANGED", function(key) if key == "showFuture" and f:IsShown() then A.fillPicker() end end)
+    A.listen("SETTINGS_CHANGED", function(key)
+        if key ~= "showKeys" then return end
+        if P.inst and P.inst ~= "none" and not A.opt(key) then
+            local present
+            for _, instance in ipairs(items.instanceList()) do if instance.id == P.inst then present = true end end
+            if not present then P.inst, P.enc, P.diff = nil, nil, nil end
+        end
+        if f:IsShown() and P.mode == "item" then showFilters(); A.fillPicker() end
+    end)
 end
 
 function A.openPicker(mode, slot, socket)
@@ -1249,8 +1362,9 @@ function A.openPicker(mode, slot, socket)
     -- (the socket is kept as a number: nil is socket 1 on both sides of the comparison)
     local same = f:IsShown() and P.mode == mode and P.slot == slot and (P.socket or 1) == (socket or 1)
     P.mode, P.slot, P.socket = mode, slot, socket or 1
+    if not same and mode == "item" and (slot == 13 or slot == 14) then P.itemStats = nil end
     if not same then
-        P.text = ""
+        P.text, P.showHeld = "", nil
         search:SetText("")
         P.offset = 0
     end

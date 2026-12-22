@@ -34,7 +34,7 @@ local function stub(name)
     end
     A[name] = self
 end
-for _, name in ipairs({"toggle", "open", "toggleSettings", "loadUnit", "inspectUnit", "debugDump"}) do stub(name) end
+for _, name in ipairs({"toggle", "open", "openCharacter", "toggleSettings", "loadUnit", "inspectUnit", "debugDump"}) do stub(name) end
 
 ---------------------------------------------------------------- whose talents the inspect data holds
 -- The inspect API holds the talents of the last player the server answered about. Whose
@@ -105,12 +105,12 @@ function A.updateCharButton()
     if not CharacterFrame then return end
     if not A.charButton then
         -- the planner takes the character window's place: that one closes (A.open)
-        local b = ui.button(CharacterFrame, "Arim Armory", function() A.open() end)
+        local b = ui.button(CharacterFrame, "Arim Armory", function() A.openCharacter() end)
         b:SetWidth(104); b:SetHeight(22)
         -- in the row of the window's tabs: the title bar is full on Sirus
         followTabs(b, CharacterFrame, "CharacterFrameTab")
         b:SetFrameLevel(CharacterFrame:GetFrameLevel() + 20)
-        ui.tip(b, "Arim Armory", "Планировщик экипировки: любые вещи, чары и камни, наборы, сравнение характеристик. Окно персонажа закроется.")
+        ui.tip(b, "Arim Armory", "Открыть свою текущую экипировку и характеристики. Недавние осмотры доступны во вкладке «Сравнение».")
         A.charButton = b
     end
     ui.show(A.charButton, A.opt("charButton"))

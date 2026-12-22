@@ -10,6 +10,7 @@ A.items = items
 
 local format, floor, pairs, ipairs, next, type, tonumber, tostring = string.format, math.floor, pairs, ipairs, next, type, tonumber, tostring
 local tinsert, sort = table.insert, table.sort
+local max, min, abs = math.max, math.min, math.abs
 local GetItemInfo, GetItemStats = GetItemInfo, GetItemStats
 
 ---------------------------------------------------------------- slots
@@ -29,10 +30,10 @@ A.SLOTS = {
     {slot = 6,  key = "WaistSlot",         name = "Пояс",            inv = {6},              side = "R", extra = true, buckle = true},
     {slot = 7,  key = "LegsSlot",          name = "Ноги",            inv = {7},              side = "R", ench = true},
     {slot = 8,  key = "FeetSlot",          name = "Ступни",          inv = {8},              side = "R", ench = true},
-    {slot = 11, key = "Finger0Slot",       name = "Палец",           inv = {11},             side = "R", ench = "ring"},
-    {slot = 12, key = "Finger1Slot",       name = "Палец",           inv = {11},             side = "R", ench = "ring"},
-    {slot = 13, key = "Trinket0Slot",      name = "Аксессуар",       inv = {12},             side = "R"},
-    {slot = 14, key = "Trinket1Slot",      name = "Аксессуар",       inv = {12},             side = "R"},
+    {slot = 11, key = "Finger0Slot",       name = "Палец 1",         inv = {11},             side = "R", ench = "ring"},
+    {slot = 12, key = "Finger1Slot",       name = "Палец 2",         inv = {11},             side = "R", ench = "ring"},
+    {slot = 13, key = "Trinket0Slot",      name = "Аксессуар 1",     inv = {12},             side = "R"},
+    {slot = 14, key = "Trinket1Slot",      name = "Аксессуар 2",     inv = {12},             side = "R"},
     {slot = 16, key = "MainHandSlot",      name = "Правая рука",     inv = {13, 17, 21},     side = "B", ench = true},
     {slot = 17, key = "SecondaryHandSlot", name = "Левая рука",      inv = {13, 14, 17, 22, 23}, side = "B", ench = "offhand"},
     {slot = 18, key = "RangedSlot",        name = "Дальний бой",     inv = {15, 25, 26, 28}, side = "B", ench = "ranged"},
@@ -96,7 +97,8 @@ function items.usable(classID, subID, invType, slot, class, armor)
         local w = WEAPONS[class]
         if w and not w[subID] then return false end
         if slot == 17 then
-            if invType == 17 then return class == "WARRIOR" end
+            -- a two-hander there is the warrior's "Хватка титана" (the plan's talents tell)
+            if invType == 17 then return class == "WARRIOR" and A.gear.twoInOne(subID) end
             if invType == 13 or invType == 22 then return DUAL[class] == true end
         end
         if invType == 25 or (invType == 15) or (invType == 26 and subID ~= 19) then
@@ -121,7 +123,7 @@ function items.listedName(name)
     return not RU or name:find("[\208\209]") ~= nil
 end
 function items.hasDatabase()
-    IC = IC or rawget(_G, "ItemsCache")
+    IC = rawget(_G, "ItemsCache")
     return type(IC) == "table"
 end
 
@@ -241,6 +243,12 @@ A.on("ITEM_DATA_LOAD_RESULT", function(_, id, ok)
     if not pumpSoon then pumpSoon = A.after(0, function() pumpSoon = nil; pump() end) end
 end)
 
+-- A background cache hint gets no special weight in the picker or the plan.
+function items.warm(id)
+    if not id or pending[id] or queued[id] or hasFailed(id) or items.loaded(id) then return false end
+    items.request(id)
+    return pending[id] ~= nil
+end
 function items.pendingCount()
     local n = 0
     for _ in pairs(pending) do n = n + 1 end
@@ -453,7 +461,29 @@ function items.equipLine(text)
 end
 
 local socketCache = {}
+-- "Уникальный использующийся" (the item itself: its id) or "Уникальный использующийся
+-- предмет: Кольца союза (1)" (one of a kind: the kind's name); nil for other lines. Only
+-- what allows a single piece counts here: two of a kind of two may be worn.
+local uniqueWords
+local function uniqueKey(text, id)
+    if not uniqueWords then
+        local function word(key, default) local s = rawget(_G, key); return type(s) == "string" and s ~= "" and s or default end
+        local function pattern(s)
+            s = s:gsub("[%^%$%(%)%.%[%]%*%+%-%?]", "%%%0")
+            return "^" .. s:gsub("%%s", "(.+)"):gsub("%%d", "(%%d+)") .. "$"
+        end
+        uniqueWords = {[word("ITEM_UNIQUE", "Уникальный")] = true, [word("ITEM_UNIQUE_EQUIPPABLE", "Уникальный использующийся")] = true,
+            kinds = {pattern(word("ITEM_LIMIT_CATEGORY_MULTIPLE", "Уникальный использующийся предмет: %s (%d)")),
+                pattern(word("ITEM_LIMIT_CATEGORY", "Уникальный: %s (%d)"))}}
+    end
+    if uniqueWords[text] then return id end
+    for _, p in ipairs(uniqueWords.kinds) do
+        local kind, n = text:match(p)
+        if kind then return tonumber(n) == 1 and kind or nil end
+    end
+end
 -- {colors = {"red", "blue", ...}, bonusText = "+6 к силе" or nil, bonus = stats or nil,
+--  unique = what only one piece of may be worn (uniqueKey) or nil,
 --  equip = stats of the item's passive spells or nil, equipSolo = {stat = true} of those
 --  that do not stack with the same effect of another item}
 -- nil while the item is not loaded
@@ -465,7 +495,7 @@ function items.sockets(e)
     if not base then return nil end
     local names, pre = socketNames(), prefix()
     local colors, bonusText = {}, nil
-    local lines, solo = {}, {}
+    local lines, solo, unique = {}, {}, nil
     scan:SetOwner(UIParent, "ANCHOR_NONE")
     scan:ClearLines()
     scan:SetHyperlink(key)
@@ -485,6 +515,8 @@ function items.sockets(e)
                 colors[#colors + 1] = color
             elseif text:sub(1, #pre) == pre then
                 bonusText = text:sub(#pre + 1)
+            elseif not unique then
+                unique = uniqueKey(text, e.id)
             end
         end
     end
@@ -497,7 +529,7 @@ function items.sockets(e)
             for _ = 1, base._sockets[color] or 0 do colors[#colors + 1] = color end
         end
     end
-    c = {colors = colors, bonusText = bonusText, bonus = bonusText and items.statsForText(bonusText) or nil}
+    c = {colors = colors, bonusText = bonusText, bonus = bonusText and items.statsForText(bonusText) or nil, unique = unique}
     -- what the "Если на персонаже" lines give beyond the item's own stats
     for k, v in pairs(lines) do
         local extra = v - (base[k] or 0)
@@ -579,7 +611,23 @@ items.SOCKET_MASK = {meta = 1, red = 2, yellow = 4, blue = 8, prismatic = 14}
 
 -- Item links of 3.3.5 keep the ENCHANT of each gem, not the gem item: a slot entry
 -- holds those enchant ids, and the gem item is found through the client's data.
-local gemByEnch
+local gemByEnch, uniqueByEnch
+-- Learning a gem from its enchant is safe only if there is exactly one
+-- corresponding item in the data. Never persist a best-quality guess.
+function items.uniqueGem(ench)
+    if not ench or ench <= 0 then return end
+    if not uniqueByEnch then
+        uniqueByEnch = {}
+        local function put(effect, id)
+            local prev = uniqueByEnch[effect]
+            if prev ~= nil and prev ~= id then uniqueByEnch[effect] = false
+            else uniqueByEnch[effect] = id end
+        end
+        for id, v in pairs(D.gem) do put(v[1], id) end
+        for id, versions in pairs(D.gemVar) do for _, effect in ipairs(versions) do put(effect, id) end end
+    end
+    return uniqueByEnch[ench] or nil
+end
 local function gemIndex()
     if gemByEnch then return gemByEnch end
     gemByEnch = {}
@@ -646,10 +694,14 @@ local function kindOf(g)
     return "old"
 end
 
-local function fillGem(g, ench, itemID)
+local function fillGem(g, ench, itemID, cacheOnly)
     local en = D.ench[ench]
     local name, q, ilvl, _, subID, _, icon
-    if itemID then name, q, ilvl, _, subID, _, icon = items.info(itemID) end
+    local row = cacheOnly and IC and IC[itemID]
+    if row then
+        name, q, ilvl, subID = row[NAME_FIELD], row[3], row[4], row[7]
+        if row[10] and row[10] ~= "" then icon = "Interface\\Icons\\" .. row[10] end
+    elseif itemID then name, q, ilvl, _, subID, _, icon = items.info(itemID) end
     g.id, g.ench = itemID, ench
     g.name = name or (en and en[1]) or ("#" .. ench)
     g.quality, g.ilvl = q, ilvl
@@ -686,6 +738,25 @@ end
 -- kinds of gems seen worn (by you or a player you inspected): out on this realm,
 -- whatever their item level says (items.gemOut)
 local wornKind = {}
+-- Reconstruct tiers on first use from this realm's real items. DBC is only a
+-- dictionary of possible effects. A guessed version is not saved as observed.
+local function learnGem(id, ench)
+    local v = D.gem[id]
+    if not v then return end
+    if ench and isVersion(id, ench) then realmVersion[id] = ench else ench = v[1] end
+    local g = fillGem({}, ench, id, true)
+    if g.kind then wornKind[g.kind] = math.max(wornKind[g.kind] or 0, g.ilvl or 0) end
+end
+local loadedKinds
+local function restoreKinds()
+    if loadedKinds then return end
+    local records = A.realm.current()
+    if not records or not items.hasDatabase() then return end
+    loadedKinds = true
+    for id, v in pairs(records) do
+        if IC[id] and IC[id][6] == 3 then learnGem(id, v.e) end
+    end
+end
 function items.noteGemVersion(itemID, ench)
     if itemID and ench and D.gem[itemID] then
         local g = items.gemItem(itemID, ench)
@@ -695,11 +766,13 @@ function items.noteGemVersion(itemID, ench)
     if itemID and ench and D.gemVar[itemID] and isVersion(itemID, ench) then realmVersion[itemID] = ench end
 end
 -- the enchant, and true when it is only a guess (the gem's data has not arrived yet)
-local function versionOf(itemID)
+local function versionOf(itemID, preview)
+    restoreKinds()
     local v, vs = D.gem[itemID], D.gemVar[itemID]
     if not vs then return v and v[1] end
     local known = realmVersion[itemID]
     if known then return known end
+    if preview and IsItemDataCachedByID and not items.loaded(itemID) then return v and v[1] or vs[1], true end
     local byText = {}
     for _, e in ipairs(vs) do
         local en = D.ench[e]
@@ -734,16 +807,17 @@ function items.gem(ench)
 end
 -- the same for one gem item of the picker (several items may share one enchant); with
 -- ench, that version of it: Sirus keeps several enchants (other values) for one gem
-function items.gemItem(itemID, ench)
+function items.gemItem(itemID, ench, preview)
     local v = D.gem[itemID]
     if not v then return end
     -- no version asked (the picker): the one this realm gives
     local guess
-    if not ench then ench, guess = versionOf(itemID) end
+    if not ench then ench, guess = versionOf(itemID, preview) end
     local key = ench == v[1] and itemID or (itemID .. ":" .. ench)
     local g = not guess and gemItemCache[key]
     if g then return g end
-    g = fillGem({}, ench, itemID)
+    g = fillGem({}, ench, itemID, preview)
+    g.guess = guess
     if g.name and g.id and not guess then gemItemCache[key] = g end
     return g
 end
@@ -793,7 +867,7 @@ end
 -- or the +44 tier's 250). A tick in the settings overrides all that. Favourites and the
 -- gem in the socket always show.
 items.GEM_KINDS = {
-    {key = "t30", label = "Камни +30", tip = "Лучшие обычные камни сейчас: сердолик, зефирит, алицит, гессонит, яшма, камень ночи."},
+    {key = "t30", label = "Камни +30", tip = "Обычные камни +30, например сердолик, зефирит, алицит, гессонит, яшма, камень ночи."},
     {key = "t25", label = "Камни +25", tip = "Треснутые: на ступень ниже +30."},
     {key = "jc", label = "Око дракона", tip = "Камни ювелиров."},
     {key = "black", label = "Черные бриллианты", tip = "ЧБ: легендарные камни для любого цветного гнезда."},
@@ -818,8 +892,8 @@ local kindLevel                      -- kind -> lowest gear level of its listed 
 local function levelOfKind(key)
     if not kindLevel then
         kindLevel = {}
-        for id in pairs(D.gem) do
-            local g = items.gemItem(id)
+        for id, spec in pairs(D.gem) do
+            local g = (not IC or IC[id]) and fillGem({}, spec[1], id, true)
             local l = g and g.kind and g.ilvl or 0
             if l >= GEAR_LEVEL and items.gemListed(g) and items.listedName(g.name)
                 and (not kindLevel[g.kind] or l < kindLevel[g.kind]) then kindLevel[g.kind] = l end
@@ -827,11 +901,12 @@ local function levelOfKind(key)
     end
     return kindLevel[key]
 end
--- out on this realm: future content shown, a gem of its kind seen worn, or its level
+-- out on this realm: a gem of its kind seen worn, or its level
 -- (its own or its kind's) within the cap; a later kind waits for one of its gems worn
 function items.gemOut(g, key)
+    restoreKinds()
+    if g and g.id and A.realm.has(g.id) then return true end
     key = key or (g and g.kind)
-    if A.opt("showFuture") == true then return true end
     -- a worn gem opens its kind up to its gear level (one without stands for the kind's
     -- lowest): a worn 277 charged diamond says nothing of the 303 ones
     local worn = wornKind[key]
@@ -891,16 +966,14 @@ function items.gemCategories()
             note = (v and "Скрыты" or "Показаны") .. ": ваш выбор (*). Щелчок вернет как по прогрессу мира."
         elseif k.lock then
             note = "Скрыты, пока не отмечены."
-        elseif A.opt("showFuture") == true then
-            note = "Показаны: включен будущий контент (Прочее)."
         elseif wornKind[k.key] then
-            note = "Показаны: такой камень замечен на вас или на осмотренном игроке."
+            note = "Этот тип камней встречался на вашем мире. Уровни проверяются отдельно."
         else
             local level = not k.later and levelOfKind(k.key)
             if level and cap then
                 note = (auto and "Скрыты, пока не выйдут" or "Показаны") .. ": ур. " .. level .. ", открыто до " .. cap .. "."
             elseif auto then
-                note = "Скрыты, пока не выйдут. Появятся сами, когда такой камень будет на вас или на осмотренном игроке."
+                note = "Пока нет подтверждения. Учитываются экипировка, сумки, добыча, торговцы, аукцион и рецепты."
             else
                 note = "Показаны: уже вышли."
             end
@@ -1127,32 +1200,96 @@ function items.sourceText(id)
     if wish and type(wish.where) == "string" and wish.where ~= "" then return wish.where end
 end
 ---------------------------------------------------------------- Mythic+ (keystone) loot
--- D.mplus (Tools\mplus.py): which seasonal dungeon a family of items (one name and slot,
--- one id per item level) drops in, and which keystone level an item level comes from per
--- the journal (0: the weekly chest). In the game the server's reward table says it for
--- this realm: the end of a run at key L gives one item level, the weekly chest of key L
--- another (C_MythicPlus.GetRewardLevelForDifficultyLevel, weekly first). Above its last
--- level the table repeats that level: those count as "and higher".
+-- D.mplus (tools/ArimArmory-Tools/update_release.py): which seasonal dungeon a family of
+-- items (one name and slot, one id per item level) drops in, and per realm which keystone
+-- gives which item level by the client's journal. The client has every level from 200 to
+-- 303 for every realm: which of them this realm gives now, only the server's reward table
+-- says (C_MythicPlus.GetRewardLevelForDifficultyLevel, weekly first): the end of a run at
+-- key L gives one item level, the weekly chest of key L another. Above its last level the
+-- table repeats that level: those count as "and higher". The table comes after login: until
+-- then the one kept from the last session counts, and without it the journal's levels.
+local srcEnc, srcDiff = {}, {}       -- item -> encounter, difficulty (journal loot only)
+local newFamilies = {}
+items.keyWarning = "Вещи из ключей и недельного сундука. В списке только те уровни, которые сейчас дают ключи на вашем мире: по таблице наград сервера, а пока она не пришла - по журналу игры."
+-- the marks of the journal's rows by realm id (C_RealmInfo): 9 Scourge, 33 Algalon,
+-- 57 Sirus x5, 42 Soulseeker, 22 Neverest x3
+local REALM_MARK = {[9] = 4, [33] = 8, [57] = 16, [42] = 32, [22] = 64}
+local function realmMark()
+    local svc = rawget(_G, "C_Service")
+    if type(svc) ~= "table" or type(svc.GetRealmID) ~= "function" then return nil end
+    return REALM_MARK[tonumber(svc.GetRealmID()) or 0]
+end
+-- Presentation filter only. It must never affect equipment, inspection, imports
+-- or the resolver. Explicit raid sources take precedence over a name collision.
+-- Returns the dungeons of a keystone item (nil for any other) and its family's key.
+local function keyFamily(id, name, inv)
+    if not (name and inv) then
+        local c = IC and IC[id]
+        if c then name, inv = c[NAME_FIELD], c[9] end
+    end
+    if not (name and inv) then return nil end
+    local k = name .. "#" .. inv
+    local enc = srcEnc[id]
+    local info = enc and items.instances[encInstance[enc]]
+    if info and info.raid then return nil, k end
+    local mp = D.mplus
+    return (mp and mp.fam and mp.fam[k]) or newFamilies[k], k
+end
+function items.isKeystone(id, name, inv)
+    return keyFamily(id, name, inv) ~= nil
+end
 local rewards                        -- {run = {[L] = ilvl}, week = {[L] = ilvl}, top = L}
+local function season()
+    local MP = rawget(_G, "C_MythicPlus")
+    if type(MP) ~= "table" or type(MP.GetCurrentSeason) ~= "function" then return nil end
+    local ok, s = pcall(MP.GetCurrentSeason)
+    s = ok and tonumber(s) or nil
+    return s and s > 0 and s or nil
+end
+-- the table kept from an earlier session on this realm (the same season, if both know it)
+local function keptRewards()
+    local _, key = A.realm.current()
+    local all = A.db and A.db.keyRewards
+    local r = key and type(all) == "table" and all[key]
+    if type(r) ~= "table" or type(r.run) ~= "table" or type(r.week) ~= "table" then return nil end
+    local now = season()
+    if now and r.season and now ~= r.season then return nil end
+    r.top = tonumber(r.top) or 40
+    return r
+end
+-- the reward table, and whether the server gave it in this session
 local function rewardTable()
-    if rewards then return rewards end
+    if rewards then return rewards, true end
     local MP = rawget(_G, "C_MythicPlus")
     local get = type(MP) == "table" and MP.GetRewardLevelForDifficultyLevel
     if type(get) ~= "function" then return nil end
     local run, week, top, any = {}, {}, 2, false
     for L = 2, 40 do
         local ok, w, e = pcall(get, L)
-        if not ok then break end
+        if not ok then w, e = 0, 0 end
         w, e = tonumber(w) or 0, tonumber(e) or 0
         if w > 0 or e > 0 then any = true end
         run[L], week[L] = e, w
         if L > 2 and (run[L] ~= run[L - 1] or week[L] ~= week[L - 1]) then top = L end
     end
     -- nothing yet: the server sends it after login, ask again next time
-    if not any then return nil end
+    if not any then return keptRewards(), false end
     rewards = {run = run, week = week, top = top}
-    return rewards
+    local _, key = A.realm.current()
+    if key and A.db then
+        if type(A.db.keyRewards) ~= "table" then A.db.keyRewards = {} end
+        A.db.keyRewards[key] = {run = run, week = week, top = top, season = season(), t = time()}
+    end
+    return rewards, true
 end
+-- what the journal says of this realm's keystones: {run = {[ilvl] = {first, last key}},
+-- week = {[ilvl] = true}, seen = {[ilvl] = true}}, nil for a realm without them
+local function keyLadder()
+    local mark, mp = realmMark(), D.mplus
+    return mark and type(mp) == "table" and type(mp.realm) == "table" and mp.realm[mark] or nil
+end
+-- true while the levels come from the client's journal, not from the server
+function items.keyGuess() return rewardTable() == nil end
 -- "13", "13-14", "15 и выше" for the keys of a table that give this item level
 local function keysText(t, ilvl, top)
     local lo, hi
@@ -1170,7 +1307,7 @@ function items.mplusText(id)
     if type(mp) ~= "table" or type(mp.fam) ~= "table" then return nil end
     local name, _, ilvl, _, _, inv = items.info(id)
     if not name or not inv then return nil end
-    local where = mp.fam[name .. "#" .. inv]
+    local where = keyFamily(id, name, inv)
     if not where then return nil end
     local places = {}
     for i in tostring(where):gmatch("%d+") do
@@ -1179,7 +1316,6 @@ function items.mplusText(id)
     end
     local dungeons = table.concat(places, ", ")
     local what
-    -- the server's table speaks of the item levels the server gives (GetItemInfo)
     local r = ilvl and rewardTable()
     if r then
         local keys = keysText(r.run, ilvl, r.top)
@@ -1188,53 +1324,44 @@ function items.mplusText(id)
             keys = keysText(r.week, ilvl, r.top)
             if keys then what = "недельный сундук (ключ " .. keys .. ")" end
         end
-    end
-    -- the journal speaks of the client's own item levels (ItemsCache): a realm may give
-    -- another level than the client's table, the journal's key still holds for the id
-    local c = items.hasDatabase() and IC[tonumber(id)]
-    local own = c and tonumber(c[4]) or ilvl
-    if not what and own and mp.lvl then
-        local l = mp.lvl[own]
-        if type(l) == "table" then
-            if (l[2] or 0) == 0 then what = "недельный сундук"
-            else what = "ключ " .. (l[1] == l[2] and tostring(l[1]) or (l[1] .. "-" .. l[2])) end
-        end
-    end
-    -- above the last key of its realm: only the weekly chest gives that level
-    if not what and own and type(mp.week) == "table" then
-        for _, b in ipairs(mp.week) do
-            if own >= (b[1] or 0) and own <= (b[2] or 0) then what = "недельный сундук" end
-        end
+    else
+        local ladder = keyLadder()
+        local l = ladder and ladder.run and ladder.run[ilvl]
+        if l then what = "ключ " .. (l[1] == l[2] and tostring(l[1]) or (l[1] .. "-" .. l[2]))
+        elseif ladder and ladder.week and ladder.week[ilvl] then what = "недельный сундук" end
     end
     return (what and (what .. " - ") or "") .. dungeons
 end
 
 -- the tooltip line itself: a keystone item says the key (or the weekly chest) and the
--- dungeon instead of the journal's pseudo-boss
+-- dungeon instead of the journal's pseudo-boss; what is not out says why
 function items.addSourceLine(tip, id)
     local mp = items.mplusText(id)
+    local text = not mp and items.sourceText(id) or nil
     if mp then
         tip:AddLine("Эпохальный+: " .. mp, 1, .6, .25, true)
-        return true
-    end
-    local text = items.sourceText(id)
-    if text then tip:AddLine("Добыча: " .. text, .6, .8, 1, true) end
-    return text ~= nil
+        if items.keyGuess() then tip:AddLine("Таблица наград сервера еще не пришла, ключ указан по журналу игры.", 1, .8, .4, true) end
+    elseif text then tip:AddLine("Добыча: " .. text, .6, .8, 1, true) end
+    local why = items.releaseText(id)
+    if why then tip:AddLine(why, 1, .5, .3, true) end
+    return mp ~= nil or text ~= nil
 end
 
 ---------------------------------------------------------------- the searchable index
 -- Built once in the background: item ids grouped by inventory type, and the gems.
--- Kept: epic and better, item level 200 to 303. What is not out yet on this realm
+-- Kept: epic and better, item level 200 and above. What is not out yet on this realm
 -- (closed raid difficulties, anything above its progress) is held back when the lists
 -- are asked for, so a raid opening needs no new index. Shirts and tabards have no
 -- stats: any of them is kept and shown.
+-- 303 is a conservative fallback for unknown sources when no journal is present.
+-- It never limits indexing, new raid levels or confirmed items.
 items.MIN_QUALITY, items.MIN_ILVL, items.MAX_ILVL = 4, 200, 303
 function items.worthListing(q, ilvl, inv)
     if inv == 4 or inv == 19 then return true end
-    return (q or 0) >= items.MIN_QUALITY and (ilvl or 0) >= items.MIN_ILVL and (ilvl or 0) <= items.MAX_ILVL
+    return (q or 0) >= items.MIN_QUALITY and (ilvl or 0) >= items.MIN_ILVL
 end
 local index, building, onBuilt = nil, false, {}
-local srcEnc, srcDiff = {}, {}       -- item -> encounter, difficulty (journal loot only)
+local indexedTable, revision, countItems, countGems, unmapped = nil, 0, 0, 0, 0
 items.gemList = {}
 items.instances = {}                 -- instanceID -> {id, name, raid, encounters = {encounterID -> name}, order}
 
@@ -1246,10 +1373,11 @@ function items.indexReady() return index ~= nil end
 -- Sanctum 25 at 271). The best loot of a difficulty may lie a step above its listed
 -- level (the Lich King 25 heroic gives 284 in a 277 raid): its journal loot found by the
 -- index counts up to that step. Everything above (a later phase's raids, weekly chests,
--- vendors) is future content, hidden unless the option showFuture is on.
+-- vendors) is held back until the realm or a confirmed item says otherwise.
 local STEP, CAP_TTL = 7, 60
 local entryLevels = {}               -- instance * 10 + difficulty -> {[item level] = true} of its loot
-local capValue, capAt
+local capValue, capAt, plainValue
+-- the cap, and the best open difficulty that is not heroic: the level of the realm's vendors
 local function journalCap()
     local EJ = C_EncounterJournal
     if not (EJ and EJ.GetInstanceInfoEx) then return nil end
@@ -1259,7 +1387,7 @@ local function journalCap()
     local all = rawget(_G, "JOURNALINSTANCE")
     if type(all) == "table" then for id in pairs(all) do note(id) end end
     for id in pairs(items.instances) do note(id) end
-    local best
+    local best, normal
     for _, inst in ipairs(ids) do
         if isRaid(inst) then
             for diff = 1, 4 do
@@ -1268,6 +1396,7 @@ local function journalCap()
                 -- level 0: the journal does not list this difficulty for the realm
                 if isOpen and lvl > 0 then
                     local top = lvl
+                    if diff <= 2 and (not normal or lvl > normal) then normal = lvl end
                     for l in pairs(entryLevels[inst * 10 + diff] or {}) do
                         if l > top and l <= lvl + STEP then top = l end
                     end
@@ -1276,7 +1405,7 @@ local function journalCap()
             end
         end
     end
-    return best
+    return best, normal
 end
 -- the cap, or nil when nothing is held back (no such journal). Read again every minute
 -- and when the journal reloads its realm data, so a raid opening shows without a restart.
@@ -1284,13 +1413,22 @@ function items.progressCap()
     local now = GetTime()
     if not capAt or now - capAt > CAP_TTL then
         capAt, openCache = now, {}
-        local cap = journalCap()
+        local cap, normal = journalCap()
         -- without the realm's list: the best open journal loot, as before (none: no cap)
         if not cap and index and (items.bestOpenIlvl or 0) < items.MAX_ILVL then cap = items.bestOpenIlvl end
         capValue = cap
+        -- Gear without a known source (vendors, crafting, PvP) goes up to the level of the
+        -- realm's plain raids and of its weekly keystone chest, whichever is lower: heroic
+        -- raids run ahead of the vendors. The client also has the later seasons' gear.
+        local r, ladder, week = rewardTable(), keyLadder(), nil
+        if r then for L = 2, 40 do week = max(week or 0, r.week[L] or 0) end
+        elseif ladder then for l in pairs(ladder.week or {}) do week = max(week or 0, l) end end
+        if week and week > 0 then normal = min(normal or week, week) end
+        plainValue = cap and normal and min(cap, normal) or nil
     end
     return capValue
 end
+function items.vendorLevel() items.progressCap(); return plainValue end
 do
     local f = CreateFrame("Frame")
     if f.RegisterCustomEvent and pcall(f.RegisterCustomEvent, f, "EJ_DUNGEON_INFO_EX_UPDATE") then
@@ -1303,24 +1441,79 @@ do
     end
 end
 local band, lshift = bit.band, bit.lshift
--- Keystone (Mythic+) loot the server gives now: the item is of a keystone family (D.mplus)
--- and its level is one the server's own reward table names for the end of a run or the
--- weekly chest of some key. The cap comes from the raids; such loot does not wait for them.
-function items.keystoneOut(id, ilvl, name, inv)
-    local mp = D.mplus
-    if type(mp) ~= "table" or type(mp.fam) ~= "table" or not ilvl then return false end
-    local r = rewardTable()
-    if not r then return false end
-    if not (name and inv) then
-        local n, _, _, _, _, i = items.info(id)
-        name, inv = n, i
+---------------------------------------------------------------- the proof from the realm itself
+-- What A.realm has met, read once per change: the keystone levels, the versions of loot that
+-- differs per realm, and the item ids by level (the client adds a series in one run of ids).
+local evidence
+local SERIES = 60                    -- ids of one series lie no further apart
+local function realmEvidence()
+    if evidence then return evidence end
+    evidence = {keys = {}, version = {}, ids = {}}
+    if not items.hasDatabase() then return evidence end
+    for id in pairs(A.realm.current() or {}) do
+        local c = IC[id]
+        if c and (c[6] == 2 or c[6] == 4) and c[4] then
+            local where, fam = keyFamily(id)
+            if where then evidence.keys[c[4]] = true
+            else
+                local t = evidence.ids[c[4]]
+                if not t then t = {}; evidence.ids[c[4]] = t end
+                t[#t + 1] = id
+                for inst, v in pairs(D.versions or {}) do
+                    if type(v.fam) == "table" and v.fam[fam] then
+                        local k = inst .. ":" .. c[4]
+                        evidence.version[k] = (evidence.version[k] or 0) + 1
+                    end
+                end
+            end
+        end
     end
-    if not (name and inv and mp.fam[name .. "#" .. inv]) then return false end
-    for L = 2, r.top do
-        if r.run[L] == ilvl or r.week[L] == ilvl then return true end
+    return evidence
+end
+-- does the realm give keystone loot of this item level now
+local function keyLevelOut(level)
+    local r = rewardTable()
+    if r then
+        for L = 2, 40 do if r.run[L] == level or r.week[L] == level then return true end end
+    else
+        local l = keyLadder()
+        if l and ((l.run and l.run[level]) or (l.week and l.week[level]) or (l.seen and l.seen[level])) then return true end
+    end
+    return realmEvidence().keys[level] == true
+end
+-- Loot that has a version per realm (D.versions: Tol'Garod and the world's caches). The
+-- journal answers for every realm's version alike. true / false, nil: no such loot.
+local function versionOut(fam, level)
+    local mark = realmMark()
+    if not mark or not fam then return nil end
+    for inst, v in pairs(D.versions or {}) do
+        if type(v.fam) == "table" and v.fam[fam] then
+            local own = v.realm and v.realm[mark]
+            if not own then return nil end
+            for d, set in pairs(own) do
+                if set[level] and (d == 0 or items.instanceOpen(inst, d)) then return true end
+            end
+            return (realmEvidence().version[inst .. ":" .. level] or 0) >= 2
+        end
+    end
+    return nil
+end
+-- an item without a source above the vendors' level: two of its series met on the realm, or
+-- a series known to be sold there
+local function seriesOut(id, level)
+    local n = 0
+    for _, other in ipairs(realmEvidence().ids[level] or {}) do
+        if other ~= id and abs(other - id) <= SERIES then n = n + 1 end
+    end
+    if n >= 2 then return true end
+    local mark = realmMark()
+    for _, s in ipairs(D.versions and D.versions.series or {}) do
+        if s[1] == mark and s[2] == level and id >= s[3] and id <= s[4] then return true end
     end
     return false
 end
+-- the original game's late gear (Ulduar to Ruby Sanctum), before anything Sirus added
+local function original(id) return id >= 36000 and id <= 56806 end
 
 -- The difficulties an item drops on, as bits (difficulty d: 2^(d-1)). The journal files an
 -- item under one difficulty (EJ_GetLootInfo); its other answer names every mode (Sirus
@@ -1349,33 +1542,103 @@ end
 items.diffMask = diffMask
 local journalRefresh = A.debounce(0.5, function() if A.fillPicker then A.fillPicker(true) end end)
 function items.journalChanged()
-    srcMask = {}
+    srcMask, openCache, capAt, rewards, evidence = {}, {}, nil, nil, nil
     journalRefresh()
 end
 
--- not out yet on this realm: above the cap, or loot of a closed difficulty (of every one it drops on)
-local function isFuture(id, ilvl, cap, name, inv)
-    if cap and (ilvl or 0) > cap and not items.keystoneOut(id, ilvl, name, inv) then return true end
+-- Is the item out on this realm: true or false, and why ("seen", "key", "version", "raid",
+-- "plain"; "nokey", "noversion", "closed", "level", "unproven"). A proof from the realm
+-- itself comes first, then the source the item has, its level last.
+local function release(id, ilvl, cap, name, inv)
+    if A.realm.has(id) then return true, "seen" end
+    local level = tonumber(ilvl) or 0
+    local where, fam = keyFamily(id, name, inv)
+    if where then
+        if keyLevelOut(level) then return true, "key" end
+        return false, "nokey"
+    end
+    local version = versionOut(fam, level)
+    if version ~= nil then return version, version and "version" or "noversion" end
     local enc = srcEnc[id]
-    if enc == nil then return false end
-    local inst = encInstance[enc]
-    if items.instanceOpen(inst, srcDiff[id]) then return false end
+    local inst = enc and encInstance[enc]
+    if level > (cap or items.MAX_ILVL) then
+        -- A named open raid difficulty is stronger evidence than the guessed ilvl step.
+        local ej = rawget(_G, "C_EncounterJournal")
+        if not (inst and items.instances[inst] and items.instances[inst].raid and ej and ej.GetInstanceInfoEx) then
+            return false, "level"
+        end
+        local mask = diffMask(id)
+        for d = 1, 4 do
+            if band(mask, lshift(1, d - 1)) ~= 0 then
+                local ok, opened, _, _, l = pcall(ej.GetInstanceInfoEx, inst, d)
+                if ok and opened and (tonumber(l) or 0) > 0 then return true, "raid" end
+            end
+        end
+        return false, "closed"
+    end
+    if enc == nil then
+        if cap and plainValue and level > plainValue and not original(id) and not seriesOut(id, level) then return false, "unproven" end
+        return true, "plain"
+    end
+    if items.instanceOpen(inst, srcDiff[id]) then return true, "raid" end
     local m = diffMask(id)
     for d = 1, 4 do
-        if d ~= srcDiff[id] and band(m, lshift(1, d - 1)) ~= 0 and items.instanceOpen(inst, d) then return false end
+        if d ~= srcDiff[id] and band(m, lshift(1, d - 1)) ~= 0 and items.instanceOpen(inst, d) then return true, "raid" end
     end
-    return true
+    return false, "closed"
+end
+local function isFuture(id, ilvl, cap, name, inv)
+    return not release(id, ilvl, cap, name, inv)
 end
 
+function items.inProgress(id, ilvl, name, inv)
+    return not isFuture(id, ilvl, items.progressCap(), name, inv)
+end
+-- the same for one item by its id (nil while its data is not in)
+-- Legendaries (Темная Скорбь 284) come from quests and crafting, not from the raids that
+-- set the cap: they run a tier ahead of it (271: up to 284); the later phases' ones (the
+-- 303 cloaks) wait.
+local LEGEND_AHEAD = 13
+local function legendOut(id, q, ilvl, cap)
+    return (q or 0) == 5 and cap ~= nil and (ilvl or 0) <= cap + LEGEND_AHEAD and original(id) and true or false
+end
+function items.release(id)
+    id = tonumber(id)
+    local c = id and IC and IC[id]
+    local name, q, ilvl, inv, class
+    if c then name, q, ilvl, inv, class = c[NAME_FIELD], c[3], c[4], c[9], c[6]
+    elseif id then
+        local n, quality, l, cl, _, i = items.info(id)
+        name, q, ilvl, inv, class = n, quality, l, i, cl
+    end
+    if not name or not ilvl or not inv or inv == 0 or (class ~= 2 and class ~= 4) then return nil end
+    if ilvl < items.MIN_ILVL or inv == 4 or inv == 19 or legendOut(id, q, ilvl, items.progressCap()) then return true, "plain" end
+    return release(id, ilvl, items.progressCap(), name, inv)
+end
+local WHY = {
+    nokey = "Еще не вышла: ключи и недельный сундук на вашем мире такой уровень сейчас не дают.",
+    noversion = "Еще не вышла: это версия для другого мира или следующего этапа.",
+    closed = "Еще не вышла: эта сложность на вашем мире закрыта.",
+    level = "Еще не вышла: уровень выше всего, что открыто на вашем мире.",
+    unproven = "Не подтверждена: источник неизвестен, а таких вещей на вашем мире еще не встречали.",
+}
+items.WHY_NOT_OUT = WHY
+-- why an item is not out here, nil for one that is (or is not known yet)
+function items.releaseText(id)
+    if not index then return nil end
+    local out, why = items.release(id)
+    if out == false then return WHY[why] end
+end
 local function noteSource(id, enc, inst, diff, ilvl)
     srcEnc[id], srcDiff[id] = enc, diff
     if not inst then return end
     local info = items.instances[inst]
     if not info then
         local ok, name = pcall(EJ_GetInstanceInfo, inst)
-        info = {id = inst, name = ok and name or ("#" .. inst), raid = isRaid(inst), encounters = {}, order = {}, diffs = {}, low = {}}
+        info = {id = inst, name = ok and name or ("#" .. inst), raid = isRaid(inst), encounters = {}, order = {}, diffs = {}, low = {}, ids = {}}
         items.instances[inst] = info
     end
+    info.ids[#info.ids + 1] = id
     if diff then info.diffs[diff] = true end
     -- the lowest level per difficulty: does the instance have anything out yet
     local d = diff or 0
@@ -1393,11 +1656,25 @@ local function noteSource(id, enc, inst, diff, ilvl)
     end
 end
 
+local function invalidateIndex()
+    revision = revision + 1
+    index, building, indexedTable = nil, false, nil
+    items.gemList, items.instances = {}, {}
+    srcEnc, srcDiff, encInstance, openCache, srcMask = {}, {}, {}, {}, {}
+    entryLevels, capAt, rewards, newFamilies, evidence = {}, nil, nil, {}, nil
+    countItems, countGems, unmapped = 0, 0, 0
+    loadedKinds, wornKind, kindLevel = nil, {}, nil
+    realmVersion, gemCache, gemItemCache = {}, {}, {}
+end
 function items.buildIndex(callback)
+    local db = rawget(_G, "ItemsCache")
+    if (index or building) and db ~= indexedTable then invalidateIndex() end
     if index then if callback then callback() end return end
     if callback then onBuilt[#onBuilt + 1] = callback end
     if building then return end
     building = true
+    indexedTable, IC = db, db
+    local gen = revision
     local buckets, gems = {}, {}
     local bestOpen = 0               -- the best open journal loot: the cap when the realm list is missing
     local function add(inv, id)
@@ -1406,6 +1683,12 @@ function items.buildIndex(callback)
         b[#b + 1] = id
     end
     local finish = function()
+        if gen ~= revision then return end
+        if indexedTable ~= rawget(_G, "ItemsCache") then
+            invalidateIndex()
+            items.buildIndex()
+            return
+        end
         if bestOpen == 0 then bestOpen = items.MAX_ILVL end
         -- the journal loot found counts for the cap now
         capAt = nil
@@ -1420,23 +1703,31 @@ function items.buildIndex(callback)
     end
     local function consider(id, classID, inv, q, ilvl, name)
         if (classID == 2 or classID == 4) and inv and inv > 0 and items.worthListing(q, ilvl, inv) then
-            if not items.listedName(name) then return end
+            if not items.listedName(name) and not A.realm.has(id) then return end
             local enc, inst, diff = items.drop(id)
-            -- closed or later loot is kept too: the lists hold it back (showFuture shows it)
+            if inst and diff == 3 and EJ_InstanceIsRaidByID and not isRaid(inst) and name then
+                newFamilies[name .. "#" .. inv] = inst
+            end
+            -- closed or later loot is kept too: apply availability when listing
             if enc then
                 noteSource(id, enc, inst, diff, ilvl or 0)
                 if (ilvl or 0) > bestOpen and items.instanceOpen(inst, diff) then bestOpen = ilvl end
             end
             add(inv, id)
-        elseif classID == 3 and D.gem[id] and items.listedName(name) then
-            gems[#gems + 1] = id
+            countItems = countItems + 1
+        elseif classID == 3 and (items.listedName(name) or A.realm.has(id)) then
+            if D.gem[id] then
+                gems[#gems + 1] = id
+                countGems = countGems + 1
+            elseif A.realm.has(id) then unmapped = unmapped + 1 end
         end
     end
     if items.hasDatabase() then
         local key
         A.job(function()
+            if gen ~= revision then return true end
             for _ = 1, 800 do
-                local id, c = next(IC, key)
+                local id, c = next(db, key)
                 if id == nil then return true end
                 key = id
                 if type(id) == "number" and id > 0 and type(c) == "table" then
@@ -1448,6 +1739,7 @@ function items.buildIndex(callback)
         -- no item table on this server: walk the client's own cache
         local id = 0
         A.job(function()
+            if gen ~= revision then return true end
             for _ = 1, 3000 do
                 id = id + 1
                 if id > 70000 then return true end
@@ -1465,14 +1757,21 @@ end
 -- instances with listed loot, raids first; while the future is hidden, only those with
 -- some loot out (an open difficulty, not all of it above the cap)
 function items.instanceList()
-    local future = A.opt("showFuture") == true
-    local cap = not future and items.progressCap() or nil
+    local cap, keys = items.progressCap(), A.opt("showKeys")
     local out = {}
     for _, info in pairs(items.instances) do
-        local shown = future
-        if not shown then
-            for d, low in pairs(info.low or {}) do
-                if items.instanceOpen(info.id, d ~= 0 and d or nil) and (not cap or low <= cap) then shown = true break end
+        local shown = false
+        for _, id in ipairs(info.ids or {}) do
+            local c = IC and IC[id]
+            local name, ilvl, inv
+            if c then name, ilvl, inv = c[NAME_FIELD], c[4], c[9]
+            else
+                local n, _, level, _, _, slot = items.info(id)
+                name, ilvl, inv = n, level, slot
+            end
+            if (keys or not items.isKeystone(id, name, inv)) and not isFuture(id, ilvl, cap, name, inv) then
+                shown = true
+                break
             end
         end
         if shown then out[#out + 1] = info end
@@ -1483,8 +1782,6 @@ function items.instanceList()
     end)
     return out
 end
-
-local LEGEND_AHEAD = 13             -- legendaries are listed this many item levels above the cap
 
 -- does an item give every stat ticked (stats: {[stat] = true})
 local function givesAll(st, want)
@@ -1500,13 +1797,17 @@ end
 -- opt: {armor = {[subclass] = true} or nil, text, instance = id or "none", encounter = id,
 --   diff = id, stats = {[stat] = true} or nil, wish = items.wishlist() or nil,
 --   ownSets = true to leave out what the tooltip gives to other classes only (tier and
---   PvP set pieces), keep = {[id] = true} never left out}
+--   PvP set pieces), keep = {[id] = true} never left out, held = true to name what is not out}
+-- After the note: the ids not out yet that pass the other filters (opt.held), and how many
+-- keystone items the lists hold back only because they are switched off.
 -- The ArimLoot wishes come first; a wished item itself (not its other difficulty) is
 -- listed even before it is out on this realm.
 function items.candidates(slot, opt)
     local def = A.slotDef[slot]
-    if not def or not index then return {}, 0, 0, {}, 0 end
+    if (index or building) and rawget(_G, "ItemsCache") ~= indexedTable then items.buildIndex() end
+    if not def or not index then return {}, 0, 0, {}, 0, nil, {}, 0 end
     opt = opt or {}
+    local held, keyed = {}, 0
     local words = opt.text and A.searchWords(opt.text)
     local textId = opt.text and tonumber(opt.text)
     local class = A.class()
@@ -1515,8 +1816,7 @@ function items.candidates(slot, opt)
     local wantInst, wantEnc, wantDiff = opt.instance, opt.encounter, opt.diff
     local want = opt.stats and next(opt.stats) and opt.stats or nil
     local wl = opt.wish
-    local future = A.opt("showFuture") == true
-    local cap = not future and items.progressCap() or nil
+    local keys, cap = A.opt("showKeys"), items.progressCap()
     local later, waiting, wished = 0, 0, {}
     local ownSets, keep, others, ask = opt.ownSets, opt.keep, 0, nil
     -- the difficulty is a raid's: loot from outside the journal has none, so with that source the filter is off
@@ -1534,10 +1834,12 @@ function items.candidates(slot, opt)
                 else
                     name, q, ilvl, classID, subID = items.info(id)
                 end
+                -- switched off: only counted, so that a list can say what it leaves out
+                local off = not keys and name and name ~= "" and items.isKeystone(id, name, inv)
                 if name and name ~= "" then
                     local ok
                     if textId then
-                        ok = id == textId
+                        ok = id == textId and not off
                     else
                         ok = items.usable(classID, subID, inv, slot, class, opt.armor)
                         if ok and wantInst then
@@ -1559,15 +1861,20 @@ function items.candidates(slot, opt)
                         local wish, exact
                         if ok and wl then wish, exact = items.wishOf(id, name, wl) end
                         -- not out yet on this realm (an id typed in is shown anyway, a
-                        -- wished item too); shirts and tabards have no level that matters.
-                        -- Legendaries (Темная Скорбь 284) come from quests and crafting, not
-                        -- from the raids that set the cap: they run a tier ahead of it (271:
-                        -- up to 284); the later phases' ones (the 303 cloaks) wait.
-                        local legend = (q or 0) == 5 and cap and (ilvl or 0) <= cap + LEGEND_AHEAD
-                        if ok and not future and not exact and not legend
+                        -- wished item too); shirts and tabards have no level that matters
+                        if ok and not exact and not legendOut(id, q, ilvl, cap)
                             and isFuture(id, ilvl, inv ~= 4 and inv ~= 19 and cap or nil, name, inv) then
-                            ok, later = false, later + 1
+                            ok = false
+                            if not off then
+                                later = later + 1
+                                if opt.held and not (ownSets and items.classFits(id, class, true) == false) then
+                                    -- a stat filter goes by the stats known by now: nothing is asked for
+                                    local st = want and items.loaded(id) and items.statsOf(id)
+                                    if not want or (st and givesAll(st, want)) then held[#held + 1] = {id, ilvl or 0, q or 0, 0} end
+                                end
+                            end
                         end
+                        if ok and off then ok, keyed = false, keyed + 1 end
                         -- a piece of another class's set (tier, PvP) the class cannot put
                         -- on: left out unless asked for; a wish and the items kept stay.
                         -- One whose data is not in yet stays listed meanwhile and is asked
@@ -1598,17 +1905,20 @@ function items.candidates(slot, opt)
             end
         end
     end
-    sort(found, function(a, b)
+    local function order(a, b)
         if a[4] ~= b[4] then return a[4] < b[4] end
         if a[2] ~= b[2] then return a[2] > b[2] end
         if a[3] ~= b[3] then return a[3] > b[3] end
         return a[1] > b[1]
-    end)
+    end
+    sort(found, order)
+    sort(held, order)
     local out = {}
     for i = 1, #found do out[i] = found[i][1] end
+    for i = 1, #held do held[i] = held[i][1] end
     -- the classes of the items not read yet: the top of the list first
     if ask then for i = 1, #out do if ask[out[i]] then items.requestLater(out[i]) end end end
-    -- An id typed in that the lists do not hold (they keep epics of item level 200-303 with
+    -- An id typed in that the lists do not hold (they keep epics of item level 200+ with
     -- a name in this language): the item itself is asked of the game. note says what came
     -- of it: {id, state = "outside" (listed now, with why), "slot" (it is for another slot),
     -- "loading", "unknown"}
@@ -1616,7 +1926,9 @@ function items.candidates(slot, opt)
     if textId and not out[1] and textId > 0 then
         local name, q, ilvl, classID, _, inv = items.info(textId)
         if name and inv and inv > 0 then
-            if def.accept[inv] then
+            if def.accept[inv] and not keys and items.isKeystone(textId, name, inv) then
+                note = {id = textId, state = "keys", name = name}
+            elseif def.accept[inv] then
                 out[1] = textId
                 note = {id = textId, state = "outside", name = name, quality = q, ilvl = ilvl}
             else
@@ -1631,15 +1943,13 @@ function items.candidates(slot, opt)
             note = {id = textId, state = hasFailed(textId) and "unknown" or "loading"}
         end
     end
-    return out, later, waiting, wished, others, note
+    return out, later, waiting, wished, others, note, held, keyed
 end
 
 ---------------------------------------------------------------- forgetting
 A.listen("UNLOAD", function()
-    index, building = nil, false
-    items.gemList, items.instances = {}, {}
-    srcEnc, srcDiff, encInstance, openCache, srcMask = {}, {}, {}, {}, {}
-    entryLevels, capAt = {}, nil
+    invalidateIndex()
+    onBuilt = {}
     if items.clearCaches then items.clearCaches() end
 end)
 
@@ -1647,8 +1957,114 @@ function items.clearCaches()
     queue, queued, qHead, qTail = {}, {}, 1, 0
     baseCache, socketCache, byText, textClash, gemByEnch = {}, {}, nil, nil, nil
     gemCache, gemItemCache, itemSet = {}, {}, nil
-    realmVersion, kindLevel = {}, nil
+    uniqueByEnch = nil
+    realmVersion, kindLevel, loadedKinds, wornKind = {}, nil, nil, {}
     itemClasses = {}
     -- what failed to load may be asked for again
     failed, noStatsAt = {}, {}
+end
+
+-- These operations never scan the network for content. ItemsCache comes from
+-- the client's generated Lua. A loot/recipe/market link only unlocks its own ID.
+function items.summary(id)
+    local c = IC and IC[id]
+    if c and c[NAME_FIELD] and c[NAME_FIELD] ~= "" then return c[NAME_FIELD], c[3], c[4] end
+    return items.info(id)
+end
+function items.indexBucket(inv)
+    return index and index[inv]
+end
+local function rebuild(done)
+    invalidateIndex()
+    items.buildIndex(done)
+end
+A.listen("REALM_STAGE", function()
+    if index or building then rebuild(journalRefresh) else items.journalChanged() end
+end)
+A.listen("REALM_ITEMS", function(changes)
+    evidence = nil
+    if not index then return end
+    local seen = A.realm.current()
+    if not seen then return end
+    for id in pairs(changes) do
+        local c = IC and IC[id]
+        if c and seen[id] and c[NAME_FIELD] and c[NAME_FIELD] ~= "" and not items.listedName(c[NAME_FIELD]) then
+            rebuild(journalRefresh)
+            return
+        end
+        if c and c[6] == 3 and seen[id] then
+            learnGem(id, seen[id].e)
+        end
+    end
+    journalRefresh()
+end)
+-- The client may send the M+ rewards after the window is open without an event.
+-- Keep a small independent signature and only repaint on actual changes.
+local timer
+local function signature()
+    local r = rewardTable()
+    if not r then return "" end
+    return table.concat(r.run, ",", 2, 40) .. "/" .. table.concat(r.week, ",", 2, 40)
+end
+function items.watch(open)
+    if timer then A.cancel(timer); timer = nil end
+    if not open then return end
+    A.realm.sync()
+    capAt, rewards = nil, nil
+    local last, lastCap = signature(), nil
+    timer = A.every(5, function()
+        if not A.window or not A.window:IsShown() then items.watch(false) return end
+        A.realm.sync()
+        if indexedTable ~= rawget(_G, "ItemsCache") then items.buildIndex() end
+        rewards = nil
+        local now, cap = signature(), items.progressCap()
+        if last ~= now or lastCap ~= cap then
+            last, lastCap = now, cap
+            journalRefresh()
+        end
+    end)
+end
+A.listen("UNLOAD", function() items.watch(false) end)
+-- what the realm gives now, in words: for /aa content and the count under the item list
+function items.releaseSummary()
+    local cap = items.progressCap()
+    local r, live = rewardTable()
+    local ladder, levels, have, from = keyLadder(), {}, {}, nil
+    local function note(l) if l > 0 and not have[l] then have[l] = true; levels[#levels + 1] = l end end
+    if r then
+        for L = 2, 40 do note(r.run[L] or 0); note(r.week[L] or 0) end
+        from = live and "от сервера" or "от сервера, прошлый вход"
+    elseif ladder then
+        for _, t in ipairs({ladder.run or {}, ladder.week or {}, ladder.seen or {}}) do for l in pairs(t) do note(l) end end
+        from = "по журналу игры, сервер еще не ответил"
+    end
+    sort(levels)
+    return {"Рейды открыты до уровня " .. tostring(cap or "?") .. ", вещи без источника - до " .. tostring(plainValue or cap or "?") .. ".",
+        "Уровни вещей из ключей: " .. (levels[1] and (table.concat(levels, ", ") .. " (" .. from .. ")") or "на этом мире нет данных") .. "."}
+end
+function items.contentStatus()
+    A.realm.sync()
+    A.realm.bags()
+    rebuild(function()
+        local seen, world = A.realm.current()
+        local gear, gems, unknown = 0, 0, 0
+        local samples = {}
+        for id, record in pairs(seen or {}) do
+            local c = IC and IC[id]
+            if c and c[6] == 3 then
+                gems = gems + 1
+                if not D.gem[id] or (record.e and not isVersion(id, record.e)) then
+                    unknown = unknown + 1
+                    if #samples < 6 then samples[#samples + 1] = "#" .. id .. (record.e and ("/" .. record.e) or "") end
+                end
+            elseif c then gear = gear + 1 end
+        end
+        A.print("Мир " .. tostring(world or "?") .. ", этап " .. tostring(A.realm.stage() or "?") .. ". Каталог " .. countItems .. " предметов и " .. countGems .. " камней.")
+        for _, line in ipairs(items.releaseSummary()) do A.print(line) end
+        A.print("Встречено на мире " .. gear .. " вещей, камней " .. gems .. ". Без описания эффекта " .. unknown
+            .. ". Вещи из ключей в списках " .. (A.opt("showKeys") and "показаны." or "скрыты (галочка «Ключи М+»)."))
+        if #samples > 0 then A.print("Камни для проверки " .. table.concat(samples, ", ") .. ". Проверьте обновления базы камней.") end
+        journalRefresh()
+        if not A.window or not A.window:IsShown() then A.markIdle() end
+    end)
 end

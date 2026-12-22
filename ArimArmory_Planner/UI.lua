@@ -173,11 +173,13 @@ function A.guard(fn, light)
 end
 
 -- what: what replaces the plan, for the undo line ("смена набора" when not given)
+local inspectionOrder = 0
 function A.setPlan(plan, what)
     local old = S.plan
     -- the worn gear shown as it is holds nothing to bring back
     if old and old ~= plan and not (old.source == "equipped" and not old.dirty) then pushUndo(what or "смена набора") end
     S.plan = plan
+    inspectionOrder = (inspectionOrder or 0) + 1
     -- the picker's list was made for the plan before
     if old ~= plan and A.closePicker then A.closePicker() end
     A.savePlan()
@@ -209,7 +211,7 @@ local function restorePlan()
     if A.cdb then
         -- (another player's set holds the gems of his own links: those are not guesses)
         for _, set in ipairs(presets.list()) do if not set.foreign then gear.fixGemVersions(set.gear) end end
-        if type(A.cdb.current) == "table" then gear.fixGemVersions(A.cdb.current.gear) end
+        if type(A.cdb.current) == "table" and not A.cdb.current.foreign then gear.fixGemVersions(A.cdb.current.gear) end
     end
     local c = A.cdb and A.cdb.current
     if type(c) == "table" and type(c.gear) == "table" and c.source ~= "equipped" then
@@ -218,7 +220,9 @@ local function restorePlan()
         -- a plan kept by a version before 1.7.7 does not say whether it was edited by hand: an unsaved one counts as edited
         local edited = c.edited
         if c.v ~= 2 then edited = c.dirty end
-        return {name = c.name or "Набор", gear = gear.copy(c.gear),
+        local label = c.name or "Набор"
+        if c.foreign and not c.presetId then label = label:gsub(" %(осмотр%)$", "") end
+        return {name = label, gear = gear.copy(c.gear),
             talents = talents.copy(c.talents) or (not c.foreign and talents.capture() or nil),
             edited = edited and true or nil, unread = c.foreign and copyUnread(c.unread) or nil,
             presetId = c.presetId, source = c.source or "draft", dirty = c.dirty, foreign = c.foreign,
@@ -230,6 +234,7 @@ end
 A.restorePlan = restorePlan
 
 -- every edit of the plan goes through here; what: the edit in a few words, for the undo line
+local manualSlots = setmetatable({}, {__mode = "k"})
 function A.edit(fn, what)
     if not S.plan then return end
     pushUndo(what)
@@ -237,7 +242,16 @@ function A.edit(fn, what)
         S.plan.source = "draft"
         S.plan.name = "Новый набор"
     end
+    local before = S.plan.foreign and gear.copy(S.plan.gear)
+    inspectionOrder = inspectionOrder + 1
     fn(S.plan)
+    if before then
+        local touched = manualSlots[S.plan] or {}
+        for _, def in ipairs(A.SLOTS) do
+            if not items.same(before[def.slot], S.plan.gear[def.slot]) then touched[def.slot] = true end
+        end
+        manualSlots[S.plan] = touched
+    end
     S.plan.dirty = true
     S.plan.edited = true
     -- a slot the user filled by hand is no longer one the game did not show
@@ -528,6 +542,9 @@ local function slotMenu(row)
     local info = S.res and S.res.slots[slot]
     local list = {{label = def.name, header = true}}
     list[#list + 1] = {key = "pick", label = "Выбрать предмет..."}
+    if not e and S.plan.unread and S.plan.unread[slot] then
+        list[#list + 1] = {key = "again", label = "Прочитать игрока еще раз"}
+    end
     if e then
         list[#list + 1] = {key = "ench", label = "Чары..."}
         if info and info.sockets then
@@ -539,8 +556,8 @@ local function slotMenu(row)
             list[#list + 1] = {key = "extra", label = def.buckle and "Пряжка (доп. гнездо)" or "Доп. гнездо (кузнечное дело)",
                 checked = e.extra and true or false}
         end
-        list[#list + 1] = {key = "nogems", label = "Убрать все камни"}
-        list[#list + 1] = {key = "noench", label = "Убрать чары"}
+        list[#list + 1] = {key = "nogems", label = "Убрать все камни", disabled = gear.lastGem(e) == 0}
+        list[#list + 1] = {key = "noench", label = "Убрать чары", disabled = (e.ench or 0) == 0 and not e.enchWait}
     end
     local eq = S.equipped and S.equipped[slot]
     if eq and not items.same(eq, e) then list[#list + 1] = {key = "worn", label = "Вернуть надетый"} end
@@ -577,8 +594,12 @@ local function slotMenu(row)
             end, def.name .. ": доп. гнездо")
         elseif key == "nogems" then A.edit(function(p) p.gear[slot].gems = {0, 0, 0, 0}; p.gear[slot].gemItems = nil end, def.name .. ": убраны камни")
         elseif key == "noench" then A.edit(function(p) p.gear[slot].ench = 0; p.gear[slot].enchWait = nil end, def.name .. ": убраны чары")
-        elseif key == "worn" then A.edit(function(p) gear.put(p.gear, slot, items.copy(eq)) end, def.name .. ": возврат надетого")
-        elseif key == "cmp" then A.edit(function(p) gear.put(p.gear, slot, items.copy(c)) end, def.name .. ": вещь из сравнения")
+        elseif key == "again" then A.inspectAgain()
+        elseif key == "worn" or key == "cmp" then
+            local gone
+            A.edit(function(p) gone = gear.put(p.gear, slot, items.copy(key == "worn" and eq or c)) end,
+                def.name .. (key == "worn" and ": возврат надетого" or ": вещь из сравнения"))
+            A.tellGone(slot, gone)
         elseif key == "clear" then A.edit(function(p) p.gear[slot] = nil end, def.name .. ": снят предмет")
         elseif key == "wish" then
             A.wish.toggle(e.id)
@@ -609,7 +630,9 @@ function A.putItem(slot, entry)
         local sock = items.sockets(entry)
         if sock and gear.lastGem(entry) > #sock.colors then entry.extra = true end
     end
-    A.edit(function(p) gear.put(p.gear, slot, entry) end, def.name .. ": новый предмет")
+    local gone
+    A.edit(function(p) gone = gear.put(p.gear, slot, entry) end, def.name .. ": новый предмет")
+    A.tellGone(slot, gone)
     return true
 end
 
@@ -738,6 +761,10 @@ local function makeSlot(parent, def)
             end
             if info and info.enchWait then GameTooltip:AddLine("Чары под иллюзией не прочитаны: в расчете их нет.", 1, .8, .2, true) end
             if info and info.enchUnknown then GameTooltip:AddLine("Чары #" .. tostring(e.ench) .. " аддону неизвестны: в расчете их нет.", 1, .8, .2, true) end
+            if info and info.warn.dup then
+                GameTooltip:AddLine("Уникальный предмет: вторая такая вещь уже в слоте «" .. A.slotDef[gear.PAIR[def.slot]].name
+                    .. "», обе сразу не надеть. В расчете этой нет.", 1, .2, .2, true)
+            end
             if info and info.warn.fit then GameTooltip:AddLine("Камень не подходит к гнезду: в расчете его нет.", 1, .2, .2, true) end
             if info and info.warn.unknownGem then GameTooltip:AddLine("Камень аддону неизвестен: в расчете его нет.", 1, .8, .2, true) end
             -- with the enchant lines off the red sign on the icon says it
@@ -760,6 +787,16 @@ local function makeSlot(parent, def)
 
     r.name = ui.line(r, "small", TEXT_W)
     r.name:SetFontObject(itemFont)
+    -- the name does what the icon does: a bigger thing to aim at. As wide as its text
+    -- (set when painted), so the model beside it still turns under the mouse
+    local nb = CreateFrame("Button", nil, r)
+    nb:SetWidth(1); nb:SetHeight(14)
+    nb:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    nb:RegisterForDrag("LeftButton")
+    for _, what in ipairs({"OnClick", "OnReceiveDrag", "OnEnter", "OnLeave"}) do
+        nb:SetScript(what, function(_, ...) return b:GetScript(what)(b, ...) end)
+    end
+    r.nameHit = nb
     -- the enchant line opens the enchant picker
     local en = CreateFrame("Button", nil, r)
     en:SetWidth(TEXT_W); en:SetHeight(14)
@@ -777,6 +814,7 @@ local function makeSlot(parent, def)
         if en2 then
             GameTooltip:SetText(en2[1], .2, 1, .2, 1, true)
             local st = stats.short(en2[2])
+            if A.isEmbroidery(e.ench) then GameTooltip:AddLine("Прок. Постоянного бонуса к духу нет.", 1, .8, .35, true) end
             if st ~= "" then GameTooltip:AddLine(st, .82, .86, .89, true) end
             local info = S.res and S.res.slots[def.slot]
             if info and info.enchNoProf then
@@ -897,6 +935,10 @@ local function arrangeSlot(r, mirror, g, w, weapon)
     r.name:SetJustifyH(mirror and "RIGHT" or "LEFT")
     r.name:SetWidth(r.textW); r.name:SetHeight(max(1, g.nameH))
     ui.show(r.name, g.nameH > 0)
+    ui.show(r.nameHit, g.nameH > 0)
+    r.nameHit:ClearAllPoints()
+    r.nameHit:SetPoint(mirror and "TOPRIGHT" or "TOPLEFT", r.name, mirror and "TOPRIGHT" or "TOPLEFT", 0, 0)
+    r.nameHit:SetHeight(max(1, g.nameH))
     anchorText(r.ench, -(3 + g.nameH))
     -- the line's clicks: its column, or as far as its text goes (set when painted)
     r.ench:SetWidth(tw); r.ench:SetHeight(max(1, g.enchH))
@@ -943,7 +985,7 @@ local function paintSlot(r)
     -- the red sign: an inactive meta gem on the helm; a missing enchant when its line is off
     -- ... and whatever the set's professions do not let it wear (the tooltips say what)
     ui.show(b.alert, (def.slot == 1 and S.res.metaOff ~= nil) or (g.enchH == 0 and info and info.warn.ench)
-        or (info and (info.warn.prof ~= nil or info.warn.fit)))
+        or (info and (info.warn.prof ~= nil or info.warn.fit or info.warn.dup)))
     ui.tint(b.alert, "ff2a1a", 1)
     if not e then
         -- a slot of an inspected player the game never showed: the look it named is only a
@@ -955,6 +997,7 @@ local function paintSlot(r)
         b.ilvl:SetText(look and "?" or "")
         if look then b.ilvl:SetTextColor(A.rgb(t.c.warn)) end
         r.name:SetText(look and (look > 0 and "не прочитано (облик)" or "не прочитано") or def.name)
+        r.nameHit:SetWidth(max(1, min(r.textW, r.name:GetStringWidth() or 1)))
         r.name:SetTextColor(A.rgb(look and t.c.warn or t.c.dim))
         r.ench.text:SetText("")
         -- the line of an empty slot says nothing and takes no mouse
@@ -974,6 +1017,7 @@ local function paintSlot(r)
     local nameW = g.names == "short" and min(r.textW, g.nameShortW) or r.textW
     -- a name longer than its room is shortened, not cut (the room of a column ends mid-page)
     r.name:SetText(fitText(r.name, name, nameW, g.itemSize))
+    r.nameHit:SetWidth(max(1, min(r.textW, r.name:GetStringWidth() or 1)))
     r.name:SetTextColor(A.rgb(A.qualityHex(q)))
     -- enchant: only what is there, or a short red note when one is missing
     local hasLine = false
@@ -1107,6 +1151,12 @@ A.loadPreset = loadPreset
 -- also when the same saved set is picked again: that puts its saved copy back.
 local function pickPreset(key)
     if key == "draft" then return end
+    local name = type(key) == "string" and key:match("^insp:(.+)$")
+    if name then
+        local recent = A.compare.recentPlan(name)
+        if recent then A.guard(function() A.setPlan(recent, "выбор недавнего персонажа") end, true) end
+        return
+    end
     local p = S.plan
     if p.presetId ~= nil and p.presetId == key then
         if not p.dirty then return end
@@ -1148,7 +1198,7 @@ local function awaitTalents(plan, unit, g)
         plan.talents = snap
         plan.sameClass = class == A.class() or nil
         if plan.presetId then plan.dirty = true end
-        if A.compare and talents.guidOf(unit) == guid then A.compare.remember(unit, pristineOf[plan] or g, snap) end
+        if A.compare and talents.guidOf(unit) == guid then A.compare.remember(unit, pristineOf[plan] or g, snap, plan.unread) end
         A.savePlan(); A.refresh()
         A.print("Таланты " .. tostring(who) .. " получены.")
     end
@@ -1163,14 +1213,23 @@ end
 -- is why it is shown as a picture and never put into the set as an item.
 -- The player is followed by GUID (the target may change), a slot filled by hand is left
 -- alone, and a set saved meanwhile is marked changed when something arrives after that.
-local INSPECT_WAIT, LOST_WAIT, QUIET_WAIT = 15, 5, 2
+local INSPECT_WAIT, LOST_WAIT, QUIET_WAIT = 15, 5, 4
+local function releaseInspect(guid)
+    local frame = rawget(_G, "InspectFrame")
+    if not guid or not frame or not frame:IsShown() or not frame.unit or UnitGUID(frame.unit) ~= guid then return end
+    if HideUIPanel then HideUIPanel(frame) else frame:Hide() end
+end
 local queues = setmetatable({}, {__mode = "k"})       -- plan -> the function that stops its queue
 local function awaitSlots(plan, unit, guid, pristine, again)
     if queues[plan] then queues[plan]() end
     local started, who = GetTime(), UnitName(unit) or "?"
     local hadUnread = plan.unread ~= nil and next(plan.unread) ~= nil
-    for _, id in pairs(plan.unread or {}) do if id > 0 then items.request(id) end end
-    local ticker, lostAt, onChange
+    local job = A.resolve.new(plan, unit, pristine)
+    plan.scan, plan.lateUntil = job, nil
+    local ticker, lostAt, onChange, wake, wakeTimer
+    local retryAt, retryDelays, quietSince = 1.8, {4.5, 9, 99}, started
+    local kept = plan.keepInspect
+    plan.keepInspect = nil
     local function pending()
         if plan.unread and next(plan.unread) then return true end
         for _, e in pairs(plan.gear) do if e.enchWait then return true end end
@@ -1179,6 +1238,16 @@ local function awaitSlots(plan, unit, guid, pristine, again)
     local function stop()
         if ticker then A.cancel(ticker); ticker = nil end
         A.off("UNIT_INVENTORY_CHANGED", onChange)
+        A.unlisten("ITEMS_LOADED", wake)
+        A.unlisten("INSPECT_TALENTS", wake)
+        A.off("ITEM_DATA_LOAD_RESULT", wake)
+        if wakeTimer then A.cancel(wakeTimer); wakeTimer = nil end
+        job.active = nil
+        if plan.scan == job then
+            plan.scanResult = {sent = job.sent, attempts = job.attempts}
+            plan.scan = nil
+        end
+        if kept and S.plan == plan and A.window and A.window:IsShown() then releaseInspect(guid) end
         if queues[plan] == stop then queues[plan] = nil end
     end
     queues[plan] = stop
@@ -1191,6 +1260,7 @@ local function awaitSlots(plan, unit, guid, pristine, again)
             if e and e.enchWait then noEnch[#noEnch + 1] = def.name end
         end
         if left[1] then
+            if guid then plan.lateUntil = GetTime() + 120 end
             A.print((lost and ("Осмотр " .. who .. " прерван: игрок пропал из виду") or ("Не все вещи " .. who .. " пришли с сервера"))
                 .. ". Не прочитано: " .. table.concat(left, ", ") .. ". Эти слоты в расчет не идут. Осмотрите игрока еще раз "
                 .. "(строка «Не прочитано» под экипировкой) или выберите вещи сами.")
@@ -1203,8 +1273,11 @@ local function awaitSlots(plan, unit, guid, pristine, again)
         A.refresh()
     end
     local function tick()
-        if S.plan ~= plan then stop() return end
+        if not job.active then return end
+        if S.plan ~= plan or not A.window or not A.window:IsShown() then stop() return end
         local u = unitOf(guid, unit)
+        local age = GetTime() - started
+        local touched = manualSlots[plan] or {}
         local changed = false
         if u then
             lostAt = nil
@@ -1213,7 +1286,7 @@ local function awaitSlots(plan, unit, guid, pristine, again)
             for _, def in ipairs(A.SLOTS) do
                 local slot = def.slot
                 local e = plan.gear[slot]
-                if not pristine[slot] then
+                if not pristine[slot] and not touched[slot] then
                     local now = gear.readSlot(u, def)
                     if now then
                         pristine[slot] = items.copy(now)
@@ -1224,52 +1297,106 @@ local function awaitSlots(plan, unit, guid, pristine, again)
                     elseif seen[slot] and not e and not (plan.unread and plan.unread[slot]) then
                         plan.unread = plan.unread or {}
                         plan.unread[slot] = seen[slot]
-                        if seen[slot] > 0 then items.request(seen[slot]) end
                         changed = true
                     end
-                elseif e and e.enchWait and gear.retryEnchant(u, def, e) then
+                elseif not touched[slot] and e and e.readVia == "tooltip" and GetInventoryItemLink(u, slot) then
+                    local now = gear.readSlot(u, def)
+                    if now and now.readVia == "link" then
+                        pristine[slot], plan.gear[slot], changed = items.copy(now), now, true
+                    end
+                elseif not touched[slot] and e and e.enchWait and gear.retryEnchant(u, def, e) then
                     local was = pristine[slot]
                     if was.id == e.id then was.ench, was.enchWait = e.ench, nil end
                     changed = true
                 end
             end
             if plan.unread and not next(plan.unread) then plan.unread = nil end
+            if pending() and age < INSPECT_WAIT then
+                A.resolve.warm(job, plan, u)
+                if age >= retryAt and job.attempts < 3 and A.resolve.ask(u, guid) then
+                    job.attempts = job.attempts + 1
+                    retryAt = retryDelays[job.attempts]
+                    A.refresh()
+                end
+            end
         else
             lostAt = lostAt or GetTime()
         end
         if changed then
             -- a set saved before this came no longer holds what is on screen
             if plan.presetId then plan.dirty = true end
-            if A.compare and u then A.compare.remember(u, pristine, plan.talents) end
+            if A.compare and u then A.compare.remember(u, pristine, plan.talents, plan.unread) end
             A.savePlan(); A.refresh()
         end
-        local age = GetTime() - started
+        if changed then quietSince = GetTime() end
         if not pending() then
-            if age >= QUIET_WAIT then finish(false) end
+            if GetTime() - quietSince >= QUIET_WAIT or age > INSPECT_WAIT then finish(false) end
         elseif age > INSPECT_WAIT then
             finish(false)
         elseif lostAt and GetTime() - lostAt > LOST_WAIT then
             finish(true)
         end
     end
+    -- Coalesce item notifications: an inspection may have several replies per frame.
+    wake = function()
+        if not job.active or wakeTimer then return end
+        wakeTimer = A.after(.10, function() wakeTimer = nil; tick() end)
+    end
+    A.listen("ITEMS_LOADED", wake)
+    A.listen("INSPECT_TALENTS", wake)
+    A.on("ITEM_DATA_LOAD_RESULT", wake)
     -- the game tells when the inspected player's items change (and when they arrive)
     onChange = function(_, changedUnit)
         if ticker and changedUnit and guid and UnitGUID(changedUnit) == guid then tick() end
     end
     A.on("UNIT_INVENTORY_CHANGED", onChange)
     ticker = A.every(.5, tick)
-    if again then tick() end
+    if again or hadUnread then tick() end
 end
 
--- The planner closes the inspect window, and the game drops the inspect data with it: what
--- is still on the way (talents, slots) is asked for again.
-local function reinspect(unit)
-    if not (NotifyInspect and UnitExists(unit) and UnitIsPlayer(unit)) then return end
-    if CanInspect and not CanInspect(unit) then return end
-    if CheckInteractDistance and not CheckInteractDistance(unit, 1) then return end
-    NotifyInspect(unit)
+-- The game can populate its cache much later (e.g. while looking at another
+-- character). No active inspection, cache warming or timers while we wait.
+local function lateLink()
+    local p = S.plan
+    if not (p and p.lateUntil and p.lateUntil >= GetTime() and p.unread and p.guid
+        and not p.scan and A.window and A.window:IsShown()) then return end
+    local u = unitOf(p.guid)
+    local original, touched = pristineOf[p], manualSlots[p] or {}
+    if not u or not original then return end
+    local changed
+    for _, def in ipairs(A.SLOTS) do
+        local slot = def.slot
+        if p.unread[slot] and not touched[slot] and not p.gear[slot] and GetInventoryItemLink(u, slot) then
+            local e = gear.readSlot(u, def)
+            if e and UnitGUID(u) == p.guid then
+                original[slot], p.gear[slot], p.unread[slot], changed = items.copy(e), e, nil, true
+            end
+        end
+    end
+    if not changed then return end
+    if not next(p.unread) then
+        p.unread, p.lateUntil = nil, nil
+        A.print("Все отложенные слоты прочитаны.")
+    end
+    if p.presetId then p.dirty = true end
+    if A.compare then A.compare.remember(u, original, p.talents, p.unread) end
+    A.savePlan()
+    A.refresh()
 end
+local lateTimer
+local function lateEvent()
+    local p = S.plan
+    if not lateTimer and p and p.lateUntil and p.lateUntil >= GetTime() then
+        lateTimer = A.after(.2, function() lateTimer = nil; lateLink() end)
+    end
+end
+A.on("PLAYER_TARGET_CHANGED", lateEvent)
+A.on("ITEM_DATA_LOAD_RESULT", lateEvent)
+A.on("UNIT_INVENTORY_CHANGED", lateEvent)
+A.listen("INSPECT_TALENTS", lateEvent)
 
+-- Keep the stock inspection alive while its unresolved slots are being read.
+-- Hiding it immediately calls ClearInspectPlayer on Sirus.
 -- the gear and talents of another player; another class's talents are shown, not counted
 function A.loadUnit(unit)
     if not unit or not UnitExists(unit) then return false end
@@ -1277,9 +1404,10 @@ function A.loadUnit(unit)
     local g = gear.fromUnit(unit)
     local n = 0
     for _ in pairs(g) do n = n + 1 end
-    -- no link at all: still loading, unless no slot holds even an unloaded item (naked)
-    if n == 0 and not gear.wearsNothing(unit) then return false end
     local unread = gear.unreadSlots(unit, g)
+    -- All icons and zero links still need the resolver. No sign of the
+    -- inventory at all is not a completed empty set.
+    if n == 0 and not next(unread) then return false end
     local _, class = UnitClass(unit)
     local same = class == A.class()
     local snap = talents.captureInspect(unit)
@@ -1287,20 +1415,24 @@ function A.loadUnit(unit)
     -- what was read, kept apart from the plan: the plan may be edited
     local pristine = gear.copy(g)
     -- the comparison keeps the players inspected this session
-    if A.compare then A.compare.remember(unit, pristine, snap) end
-    A.open()
+    if A.compare then A.compare.remember(unit, pristine, snap, unread) end
+    local frame = rawget(_G, "InspectFrame")
+    local keep = frame and frame:IsShown() and frame.unit and guid and UnitGUID(frame.unit) == guid
+        and (next(unread) ~= nil or not snap)
+    A.open(keep)
     -- guid: the 3D model shows this player while the game sees him
-    local plan = {name = name .. " (осмотр)", gear = g, talents = snap, source = "draft", dirty = true,
+    local plan = {name = name, gear = g, talents = snap, source = "draft", dirty = true,
         foreign = true, sameClass = same and snap ~= nil or nil, class = class, guid = guid,
         unread = next(unread) and unread or nil}
     pristineOf[plan] = pristine
+    plan.keepInspect = keep
     A.setPlan(plan, "осмотр " .. name)
     if not snap then awaitTalents(plan, unit, g) end
     -- always: a slot may show its item only a moment later
     awaitSlots(plan, unit, guid, pristine)
     local waitEnch = false
     for _, e in pairs(g) do if e.enchWait then waitEnch = true end end
-    if not snap or next(unread) or waitEnch then reinspect(unit) end
+    if not keep and (not snap or next(unread) or waitEnch) then A.resolve.ask(unit, guid) end
     local n2 = 0
     for _ in pairs(unread) do n2 = n2 + 1 end
     A.print("Набор " .. name .. " открыт" .. (snap and " вместе с талантами" or "") .. "."
@@ -1325,17 +1457,21 @@ function A.inspectUnit(unit, now)
     end
     A.guard(function()
         if gone() then return end
+        inspectionOrder = inspectionOrder + 1
+        local myOrder = inspectionOrder
         if now and A.loadUnit(unit) then return end
-        if NotifyInspect then NotifyInspect(unit) end
+        A.resolve.ask(unit, guid)
         local tries = 0
         local function grab()
+            if myOrder ~= inspectionOrder then return end
             tries = tries + 1
             if gone() then return end
             if A.loadUnit(unit) then return end
-            if tries < 6 then A.after(.5, grab)
+            if tries == 4 or tries == 9 then A.resolve.ask(unit, guid) end
+            if tries < 12 then A.after(.5, grab)
             else A.print("Не удалось осмотреть " .. name .. ": вещи не пришли с сервера. Попробуйте еще раз.") end
         end
-        A.after(.6, grab)
+        A.after(.30, grab)
     end, true)
     return true
 end
@@ -1349,13 +1485,12 @@ function A.inspectAgain()
     local u = p.guid and unitOf(p.guid)
     if not u then A.print("Возьмите этого игрока в цель (он должен быть рядом) и нажмите еще раз.") return false end
     if CheckInteractDistance and not CheckInteractDistance(u, 1) then A.print("Игрок слишком далеко для осмотра.") return false end
-    if NotifyInspect then NotifyInspect(u) end
+    A.resolve.ask(u, p.guid)
     -- a plan from a saved set or from before a reload: what it holds counts as read
     pristineOf[p] = pristineOf[p] or gear.copy(p.gear)
     A.print("Осматриваю " .. (UnitName(u) or "?") .. " еще раз...")
-    A.after(.6, function()
-        if S.plan == p then awaitSlots(p, u, p.guid, pristineOf[p], true) end
-    end)
+    awaitSlots(p, u, p.guid, pristineOf[p], true)
+    A.refresh()
     return true
 end
 
@@ -1528,6 +1663,37 @@ end
 
 local function hex(s) return "|cff" .. s end
 
+-- Where the troubles of the set are: {what, slots = {names}} in the order of the warning
+-- line, and the first of them a click can mend ({mode, slot, socket} for the picker)
+local function troubles()
+    local res = S.res
+    local out, by, first = {}, {}, nil
+    local function note(key, label, def, fix)
+        if not by[key] then by[key] = {what = label, slots = {}}; out[#out + 1] = by[key] end
+        local s = by[key].slots
+        if s[#s] ~= def.name then s[#s + 1] = def.name end
+        if fix and not first then first = fix end
+    end
+    for _, def in ipairs(A.SLOTS) do
+        local s = res.slots[def.slot]
+        if s then
+            local w = s.warn
+            if w.dup then note("dup", "Вторая уникальная вещь", def, {"item", def.slot}) end
+            if w.ench then note("ench", "Нет чар", def, {"ench", def.slot}) end
+            for i, sk in ipairs(s.sockets or {}) do
+                if w.gem and not sk.gem then note("gem", "Пустое гнездо", def, {"gem", def.slot, i}) end
+                if sk.gem and sk.fits == false then note("fit", "Камень не в свое гнездо", def, {"gem", def.slot, i}) end
+                if sk.jc and res.warn.jc then note("jc", "Камни ювелира (можно 3)", def, {"gem", def.slot, i}) end
+            end
+            if w.socket then note("socket", "Нет пряжки", def) end
+            if w.prof then note("prof", "Нужна профессия", def) end
+            if s.enchUnknown or w.unknownGem then note("unknown", "Неизвестные чары или камень", def) end
+            if s.bonusText and not s.bonusActive and not A.opt("hideBonusWarn") then note("bonus", "Нет бонуса за цвет", def) end
+        end
+    end
+    return out, first
+end
+
 -- one line for what is missing (only when something is), one for sets; the item level
 -- is in the stats list
 local function paintSummary()
@@ -1536,6 +1702,7 @@ local function paintSummary()
     local w = res.warn
     local parts = {}
     if res.metaOff then parts[#parts + 1] = "особый камень не активен" end
+    if w.dup then parts[#parts + 1] = "уникальная вещь дважды" end
     if w.jc then parts[#parts + 1] = "камней ювелира " .. w.jc .. " (можно 3)" end
     for skill, n in pairs(res.noProf or {}) do
         local pr = A.buffs.profBySkill[skill]
@@ -1550,14 +1717,27 @@ local function paintSummary()
     if #parts > 0 then
         summary.warn:Show()
         summary.warn.text:SetText(hex("ff3b2b") .. table.concat(parts, "  |  ") .. "|r")
-        summary.warn.tip = res.metaOff and function(tip)
-            tip:SetText("Особый камень не активен", 1, .25, .2)
-            if res.metaOff.rule then tip:AddLine("Нужно: " .. res.metaOff.rule, .82, .86, .89, true) end
-            local c = res.colorCounts
-            tip:AddLine(format("Камней: красных %d, желтых %d, синих %d", c[2], c[3], c[4]), .6, .6, .6)
-        end or nil
+        summary.warn.tip = function(tip)
+            tip:SetText("Что не так с набором", 1, .25, .2)
+            if res.metaOff then
+                tip:AddLine("Особый камень не активен", 1, .82, 0)
+                if res.metaOff.rule then tip:AddLine("Нужно: " .. res.metaOff.rule, .82, .86, .89, true) end
+                local c = res.colorCounts
+                tip:AddLine(format("Камней: красных %d, желтых %d, синих %d", c[2], c[3], c[4]), .6, .6, .6)
+            end
+            local list, first = troubles()
+            for _, x in ipairs(list) do
+                tip:AddLine(x.what, 1, .82, 0)
+                tip:AddLine(table.concat(x.slots, ", "), .82, .86, .89, true)
+            end
+            if first then
+                tip:AddLine("Щелчок - выбрать " .. (first[1] == "ench" and "чары" or first[1] == "gem" and "камень" or "вещь")
+                    .. ": " .. A.slotDef[first[2]].name .. ".", .6, .6, .6, true)
+            end
+        end
     else
         summary.warn:Hide()
+        summary.warn.tip = nil
     end
     if res.missing > 0 then
         summary.warn:Show()
@@ -1569,18 +1749,27 @@ local function paintSummary()
     for _ in pairs(S.plan.unread or {}) do unreadN = unreadN + 1 end
     if unreadN > 0 or waitN > 0 then
         local bits = {}
-        if unreadN > 0 then bits[#bits + 1] = "Не прочитано слотов: " .. unreadN .. " (в расчет не идут, уровень и статы предварительные)" end
+        local scan = S.plan.scan
+        if unreadN > 0 then
+            bits[#bits + 1] = scan and ("Читаю слоты (" .. unreadN .. "). Итог предварительный")
+                or ("Не прочитано слотов: " .. unreadN .. ". Нажмите для повтора")
+        end
         if waitN > 0 then bits[#bits + 1] = "чары под иллюзией не прочитаны: " .. waitN end
         summary.unread:Show()
         summary.unread.text:SetText(hex(t.c.gold) .. table.concat(bits, "  |  ") .. "|r")
         summary.unread.tip = function(tip)
             tip:SetText("Набор прочитан не полностью", 1, .82, 0)
-            tip:AddLine("Сервер не прислал вещи этих слотов (на Sirus так бывает с трансмогрифицированными). Вместо вещи игра называет "
-                .. "только облик, а облик - не вещь: слот остается пустым и в характеристики не идет.", .82, .86, .89, true)
+            local result = S.plan.scan or S.plan.scanResult
+            if result then tip:AddLine("Повторных осмотров " .. result.attempts .. ", описаний запрошено " .. result.sent .. ".", .8, .8, .8) end
+            tip:AddLine("Пока нет ссылки на предмет, его характеристики в итог не входят. Видимая иконка может быть обликом.", .82, .86, .89, true)
+            if S.plan.lateUntil and GetTime() < S.plan.lateUntil then
+                tip:AddLine("Если ссылка появится, аддон заполнит слот. Верните игрока в цель и оставьте это окно открытым.", .82, .86, .89, true)
+            end
             for _, def in ipairs(A.SLOTS) do
                 if S.plan.unread and S.plan.unread[def.slot] then tip:AddLine(def.name, 1, .5, .3) end
             end
-            tip:AddLine("Щелчок - осмотреть игрока еще раз (он должен быть рядом; набор и ваши правки останутся).", .6, .6, .6, true)
+            tip:AddLine("Щёлкните здесь для повторного осмотра рядом с игроком. Ручные правки сохранятся.", .8, .8, .8, true)
+            tip:AddLine("Есть ссылка от игрока? Откройте нужный слот, закройте строку ввода и нажмите Shift + ЛКМ по ссылке в чате.", .8, .8, .8, true)
         end
     else
         summary.unread:Hide()
@@ -1645,7 +1834,8 @@ end
 local function paintHeader()
     local p = S.plan
     header.picker:Set(p.presetId or (p.source == "equipped" and "equipped") or "draft")
-    header.picker:SetLabel(p.name .. (p.dirty and " *" or ""))
+    local pending = p.foreign and not p.presetId and p.dirty
+    header.picker:SetLabel(p.name .. (pending and " (не сохранён)" or (p.dirty and " *" or "")))
     header.picker.labelled = nil
     header.save:SetOn(p.dirty or not p.presetId)
     local now = p.source == "equipped" and not p.dirty
@@ -1843,8 +2033,9 @@ local function build()
     header.picker = ui.listPicker(f, PICK_W, function()
         local opts = presetOptions(true)
         if S.plan and not S.plan.presetId and S.plan.source ~= "equipped" then
-            table.insert(opts, 2, {key = "draft", label = S.plan.name .. " (не сохранен)"})
+            table.insert(opts, 2, {key = "draft", label = S.plan.name .. " (не сохранён)"})
         end
+        A.compare.appendRecent(opts, S.plan)
         return opts
     end, pickPreset, {search = "Поиск набора", rows = 14, listWidth = 260})
     header.save = ui.button(f, "Сохранить", save, true)
@@ -1920,10 +2111,17 @@ local function build()
     summary.unread:SetScript("OnClick", function() A.inspectAgain() end)
     summary.unread:Hide()
     summary.warn = line(gearPage)
+    summary.warn.warnLine = true
+    summary.warn:SetScript("OnClick", function()
+        if not S.res then return end
+        local _, first = troubles()
+        if first then A.openPicker(first[1], first[2], first[3]) end
+    end)
     summary.sets = line(gearPage)
 
     f:SetScript("OnShow", function()
         A.markUsed()
+        items.watch(true)
         A.on("UNIT_INVENTORY_CHANGED", A.onUnitChange)
         A.on("PLAYER_EQUIPMENT_CHANGED", A.onAnyChange)
         A.on("UNIT_AURA", A.onUnitChange)
@@ -1934,6 +2132,10 @@ local function build()
         A.refreshNow()
     end)
     f:SetScript("OnHide", function()
+        inspectionOrder = inspectionOrder + 1
+        if S.plan and queues[S.plan] then queues[S.plan]() end
+        if S.plan then S.plan.lateUntil = nil end
+        items.watch(false)
         A.off("UNIT_INVENTORY_CHANGED", A.onUnitChange)
         A.off("PLAYER_EQUIPMENT_CHANGED", A.onAnyChange)
         A.off("UNIT_AURA", A.onUnitChange)
@@ -1973,10 +2175,10 @@ A.listen("BUFFS_CHANGED", function() if A.window and A.window:IsShown() then A.r
 
 -- The planner takes the place of the game's character and inspect windows: they close
 -- (the inspect window takes its data with it - A.loadUnit has read it by then).
-local function hideGameFrames()
+local function hideGameFrames(keepInspect)
     for _, name in ipairs({"CharacterFrame", "InspectFrame"}) do
         local fr = rawget(_G, name)
-        if type(fr) == "table" and fr.IsShown and fr:IsShown() then
+        if type(fr) == "table" and fr.IsShown and fr:IsShown() and not (keepInspect == true and name == "InspectFrame") then
             if HideUIPanel then HideUIPanel(fr) else fr:Hide() end
             -- a skin may keep its own panel open: the frame itself goes
             if fr:IsShown() then fr:Hide() end
@@ -1984,18 +2186,33 @@ local function hideGameFrames()
     end
 end
 
-function A.toggle()
+function A.toggle(keepInspect)
     if not A.cdb then return end
     if not f then build() end
     if f:IsShown() then f:Hide() return end
     if not S.plan then S.plan = restorePlan() end
-    hideGameFrames()
+    hideGameFrames(keepInspect)
     f:Show()
     -- the item index is built in the background on the first opening
     items.buildIndex()
 end
-function A.open()
-    if not f or not f:IsShown() then A.toggle() else hideGameFrames() end
+function A.open(keepInspect)
+    if not f or not f:IsShown() then A.toggle(keepInspect) else hideGameFrames(keepInspect) end
+end
+
+-- The character sheet is a specific entry point. Minimap, slash command and
+-- keybind keep their ordinary resume behaviour. Protect genuine manual edits.
+function A.openCharacter()
+    if not A.cdb then return end
+    A.guard(function()
+        if S.plan and queues[S.plan] then queues[S.plan]() end
+        if waiting then A.unlisten("INSPECT_TALENTS", waiting); waiting = nil end
+        S.page, S.side = "gear", "stats"
+        A.setPlan(planFromEquipped(), "возврат к своей экипировке")
+        A.open()
+        if S.collapsed then A.setCollapsed(false) else A.relayout() end
+        A.refreshNow()
+    end, true)
 end
 
 ---------------------------------------------------------------- links to the chat
@@ -2160,7 +2377,9 @@ function A.debugDump(only)
                         .. (k.gem and (tostring(k.gem.ench) .. "=" .. tostring(k.gem.id) .. "c" .. tostring(k.gem.color)) or "-")
                         .. (k.match and "+" or "") .. (k.fits == false and "!не подходит" or "")
                 end
-                out(def.slot .. " В ПЛАНЕ: #" .. tostring(e.id) .. " " .. (s.name or "?") .. " чары=" .. tostring(e.ench or 0)
+                out(def.slot .. " В ПЛАНЕ: #" .. tostring(e.id) .. " " .. (s.name or "?")
+                    .. (e.readVia == "tooltip" and " (подсказка слота)" or (e.readVia == "link" and " (ссылка слота)" or ""))
+                    .. " чары=" .. tostring(e.ench or 0)
                     .. (s.enchWait and "(не прочитаны)" or "") .. (s.enchUnknown and "(неизвестны)" or "") .. (s.enchMisread and "(иллюзия)" or "")
                     .. " гнезд=" .. tostring(s.native) .. (e.extra and "+1" or (e.extra == false and " (доб. выкл.)" or ""))
                     .. " " .. table.concat(parts, " ") .. " бонус=" .. tostring(s.bonusText) .. (s.bonusActive and " ok" or "")
@@ -2168,6 +2387,11 @@ function A.debugDump(only)
             else
                 local look = p.unread and p.unread[def.slot]
                 out(def.slot .. " В ПЛАНЕ: пусто" .. (look and (" (не прочитано, облик #" .. tostring(look) .. ")") or ""))
+            end
+            if only and p.foreign then
+                local scan = p.scan or p.scanResult
+                out("  Осмотр. Источник " .. (e and e.readVia or "нет текущей ссылки") .. ", повторов "
+                    .. (scan and scan.attempts or 0) .. ", запросов описаний " .. (scan and scan.sent or 0))
             end
             if only then
                 local link = GetInventoryItemLink("player", def.slot)

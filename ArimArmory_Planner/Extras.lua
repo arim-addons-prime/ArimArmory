@@ -25,19 +25,11 @@ local tab = "look"                       -- the last tab seen comes back on open
 -- the options the panel shows: a change of any other (the minimap button's angle while
 -- it is dragged) does not touch the controls
 local WATCHED = {style = true, model = true, compact = true, itemNames = true, enchNames = true, itemFont = true,
-    enchFont = true, gemSize = true, hideBonusWarn = true, showFuture = true, charButton = true, minimap = true}
+    enchFont = true, gemSize = true, hideBonusWarn = true, showKeys = true, charButton = true, minimap = true}
 local SIZE_TIP = "Серое число - размер стиля, щелчок по числу вернет его. Колесо мыши тоже меняет."
 
 local function relayout()
     if A.relayout then A.relayout() else A.refresh() end
-end
-
--- the item level the realm's progress has reached, when the items know it
-local function progressCap()
-    local f = A.items and A.items.progressCap
-    local cap = f and f()
-    if type(cap) == "table" then cap = cap.ilvl or cap[1] end
-    return tonumber(cap)
 end
 
 local function buildSettings()
@@ -262,15 +254,8 @@ local function buildSettings()
 
     ---------------------------------------- Прочее
     local misc = pages.misc
-    r = row(misc, "Контент")
-    local future = check(r, CTRL_X, "Показывать будущий контент", "showFuture", function() A.refresh() end, nil, CTRL_W)
-    syncs[#syncs + 1] = function()
-        local cap = progressCap()
-        future.label:SetText(cap and ("Показывать вещи выше " .. cap .. " уровня") or "Показывать будущий контент")
-        ui.tip(future, "Будущий контент", cap
-            and ("Сейчас открыты вещи до " .. cap .. " уровня. Галочка покажет и вещи из рейдов, которые еще не открыты.")
-            or "Показывать и вещи из рейдов, которые еще не открыты.")
-    end
+    r = row(misc, "Подбор")
+    check(r, CTRL_X, "Показывать вещи из ключей (М+)", "showKeys", function() A.refresh() end, A.items.keyWarning, CTRL_W)
     r = row(misc, "Кнопки")
     check(r, CTRL_X, "У персонажа", "charButton", function() A.updateCharButton() end, "Кнопка под окном персонажа.")
     check(r, CTRL_X + COL, "У миникарты", "minimap", function() A.updateMinimapButton() end,
@@ -298,7 +283,7 @@ local function buildSettings()
     A.listen("SETTINGS_CHANGED", function(key)
         if not panel:IsShown() or not WATCHED[key] then return end
         sync()
-        -- an untouched opacity is the style's own (no slider is held while the style changes)
+        -- keep the opacity slider in sync while changing the theme
         if key == "style" then panel.alphaSlider:Set(A.opt("opacity")) end
     end)
     panel:SetScript("OnShow", function()

@@ -57,8 +57,35 @@ local CRIT_TO_DODGE = {WARRIOR = .85 / 1.15, PALADIN = 1 / 1.15, HUNTER = 1.11 /
 -- the form the character is in, as the number the talents' form masks count from (cat 1,
 -- tree 2, bear 5, dire bear 8, battle / defensive / berserker stance 17 / 18 / 19,
 -- shadowform 28, stealth 30, moonkin 31); the forms are told by their spells' names
+-- A death knight's presences are on that bar too, but no talent names them by a number: they
+-- go by their spell ids.
 local FORM_SPELL = {[768] = 1, [33891] = 2, [783] = 3, [1066] = 4, [5487] = 5, [9634] = 8, [2457] = 17, [71] = 18,
-    [2458] = 19, [15473] = 28, [1784] = 30, [24858] = 31}
+    [2458] = 19, [15473] = 28, [1784] = 30, [24858] = 31, [48263] = 48263, [48265] = 48265, [48266] = 48266}
+-- What a form gives by itself (its passive spell: 1178, 9635, 24905, 48263 with 61261), as
+-- talentFx tuples: the live numbers hold it, so what a plan adds is worth that much more -
+-- the armor of a dire bear's leather counts 4.7 times, a frost knight's stamina 1.08 times.
+local FORM_FX = {
+    [5] = {{142, 1, 0, 180}, {137, 2, 0, 25}},
+    [8] = {{142, 1, 0, 370}, {137, 2, 0, 25}},
+    [31] = {{142, 1, 0, 370}},
+    [48263] = {{142, 1, 0, 60}, {137, 2, 0, 8}},
+}
+-- What a talent gives in a form only and the server scripts (a dummy effect in the data):
+-- [rank spell] = {[form] = tuple}. "Сердце дикой природы", "Естественный отбор", "Великая власть льда"
+local TALENT_FORM = {}
+for spell, v in pairs({[17003] = 2, [17004] = 4, [17005] = 6, [17006] = 8, [24894] = 10}) do
+    TALENT_FORM[spell] = {[1] = {166, 0, 0, v}, [5] = {137, 2, 0, v}, [8] = {137, 2, 0, v}}
+end
+for spell, v in pairs({[33853] = 11, [33855] = 22, [33856] = 33}) do
+    TALENT_FORM[spell] = {[5] = {142, 1, 0, v}, [8] = {142, 1, 0, v}}
+end
+for spell, v in pairs({[50384] = 4, [50385] = 8}) do
+    TALENT_FORM[spell] = {[48265] = {137, 2, 0, v}, [48266] = {137, 2, 0, v}}
+end
+-- A druid in cat, bear and moonkin form fights with the attack power of the weapon's damage
+-- per second (the server: dps x 14 - 767); "Удары хищника" adds a part of it in cat and bear.
+local FERAL_AP = {[1] = true, [5] = true, [8] = true, [31] = true}
+local PREDATOR = {[16972] = 7, [16974] = 14, [16975] = 20}
 local function currentForm()
     local count, info = rawget(_G, "GetNumShapeshiftForms"), rawget(_G, "GetShapeshiftFormInfo")
     if type(count) ~= "function" or type(info) ~= "function" then return nil end
@@ -177,8 +204,10 @@ local function newTalentTotals()
         dodge = 0, parry = 0, block = 0, exp = 0, apPct = 0, rapPct = 0, spOf = {}, healOf = {}, apOf = {}, rapOf = {},
         hpPct = 0, manaPct = 0, armorPct = 0, meleeHaste = 0, spellHaste = 0, ap = 0, rap = 0, sp = 0, heal = 0,
         spOfAp = 0, healOfAp = 0, apArmor = {}, armorOf = {}, armorBasePct = 0, bvPct = 0, rangedHaste = 0,
-        health = 0, mp5 = 0, mp5Of = {}, regenCast = 0, rating = {}, spen = 0, bestPct = 0, healPct = 0}
+        health = 0, mp5 = 0, mp5Of = {}, regenCast = 0, rating = {}, spen = 0, bestPct = 0, healPct = 0, feralPct = 0}
 end
+-- percents of one number multiply each other on the server: 20% and 6% are 27.2%, not 26%
+local function also(old, v) return ((1 + (old or 0) / 100) * (1 + v / 100) - 1) * 100 end
 
 local function weaponFits(icls, isub, weapons)
     if not icls or icls < 0 then return true end
@@ -198,14 +227,18 @@ end
 -- counts in them only
 local function formFits(mask, form)
     if not mask or mask == 0 then return true end
-    return form ~= nil and band(mask, 2 ^ (form - 1)) ~= 0
+    return form ~= nil and form <= 32 and band(mask, 2 ^ (form - 1)) ~= 0
+end
+local function addStatPct(t, misc, v)
+    if misc == -1 then for _, k in ipairs(STAT_KEYS) do t[k] = also(t[k], v) end
+    elseif STAT_OF[misc] then t[STAT_OF[misc]] = also(t[STAT_OF[misc]], v) end
 end
 
 local function applyFx(T, f, weapons, form)
     local a, misc, miscB, v, icls, isub = f[1], f[2], f[3], f[4], f[5], f[6]
     if not weaponFits(icls, isub, weapons) or not formFits(f[7], form) then return end
     if a == 29 then addPct(T.flat, nil, misc, v)
-    elseif a == 137 then addPct(T.pct, nil, misc, v)
+    elseif a == 137 then addStatPct(T.pct, misc, v)
     elseif a == 54 then T.hit = T.hit + v
     -- the server adds spell hit auras to every spell, whatever school they name
     -- (Enlightened Judgements names none)
@@ -221,8 +254,8 @@ local function applyFx(T, f, weapons, form)
     elseif a == 47 then T.parry = T.parry + v
     elseif a == 51 then T.block = T.block + v
     elseif a == 240 then T.exp = T.exp + v
-    elseif a == 166 then T.apPct = T.apPct + v
-    elseif a == 167 then T.rapPct = T.rapPct + v
+    elseif a == 166 then T.apPct = also(T.apPct, v)
+    elseif a == 167 then T.rapPct = also(T.rapPct, v)
     elseif a == 174 then addPct(T.spOf, nil, miscB, v)
     -- healing of a stat names the stat in the first misc value (spell power: in the second)
     elseif a == 175 then addPct(T.healOf, nil, misc, v)
@@ -231,22 +264,22 @@ local function applyFx(T, f, weapons, form)
     elseif a == 238 then T.healOfAp = T.healOfAp + v
     elseif a == 268 then addPct(T.apOf, nil, misc, v)
     elseif a == 212 then addPct(T.rapOf, nil, misc, v)
-    elseif a == 133 then T.hpPct = T.hpPct + v
-    elseif a == 132 then if misc == 0 then T.manaPct = T.manaPct + v end
+    elseif a == 133 then T.hpPct = also(T.hpPct, v)
+    elseif a == 132 then if misc == 0 then T.manaPct = also(T.manaPct, v) end
     -- armor: 142 is a percent of the items' armor ("Крепость"), 101 of the whole armor
-    elseif a == 142 then if band(misc, 1) ~= 0 then T.armorBasePct = T.armorBasePct + v end
-    elseif a == 101 then if band(misc, 1) ~= 0 then T.armorPct = T.armorPct + v end
+    elseif a == 142 then if band(misc, 1) ~= 0 then T.armorBasePct = also(T.armorBasePct, v) end
+    elseif a == 101 then if band(misc, 1) ~= 0 then T.armorPct = also(T.armorPct, v) end
     -- armor of a stat ("Чародейская стойкость": 150% of the intellect)
     elseif a == 182 then if band(misc, 1) ~= 0 then addPct(T.armorOf, nil, miscB, v) end
     -- attack power of the armor: 1 for every v points ("Во всеоружии", "Клинковая броня")
     elseif a == 285 then if v > 0 then T.apArmor[#T.apArmor + 1] = v end
-    elseif a == 150 then T.bvPct = T.bvPct + v
-    elseif a == 138 then T.meleeHaste = T.meleeHaste + v
-    elseif a == 140 then T.rangedHaste = T.rangedHaste + v
-    elseif a == 192 then T.meleeHaste = T.meleeHaste + v; T.rangedHaste = T.rangedHaste + v
-    elseif a == 216 or a == 65 then T.spellHaste = T.spellHaste + v
+    elseif a == 150 then T.bvPct = also(T.bvPct, v)
+    elseif a == 138 then T.meleeHaste = also(T.meleeHaste, v)
+    elseif a == 140 then T.rangedHaste = also(T.rangedHaste, v)
+    elseif a == 192 then T.meleeHaste = also(T.meleeHaste, v); T.rangedHaste = also(T.rangedHaste, v)
+    elseif a == 216 or a == 65 then T.spellHaste = also(T.spellHaste, v)
     elseif a == 193 then
-        T.meleeHaste = T.meleeHaste + v; T.rangedHaste = T.rangedHaste + v; T.spellHaste = T.spellHaste + v
+        T.meleeHaste = also(T.meleeHaste, v); T.rangedHaste = also(T.rangedHaste, v); T.spellHaste = also(T.spellHaste, v)
     elseif a == 99 then T.ap = T.ap + v
     elseif a == 124 then T.rap = T.rap + v
     elseif a == 13 then if band(misc, 126) ~= 0 then T.sp = T.sp + v end
@@ -305,6 +338,7 @@ end
 function stats.talentTotals(snap, weapons, form, pick, live)
     local T = newTalentTotals()
     addRacials(T, weapons or {}, form, pick, live)
+    for _, f in ipairs(FORM_FX[form or 0] or {}) do applyFx(T, f, weapons or {}, form) end
     local tree = snap and A.talents.tree()
     if not tree then return T end
     local fxAll = D.talentFx
@@ -316,6 +350,9 @@ function stats.talentTotals(snap, weapons, form, pick, live)
                 local spell = A.talents.spell(tab, tl.index, r)
                 local fx = spell and fxAll[spell]
                 if fx then for _, f in ipairs(fx) do applyFx(T, f, weapons, form) end end
+                local own = spell and TALENT_FORM[spell] and TALENT_FORM[spell][form or 0]
+                if own then applyFx(T, own, weapons, form) end
+                if spell and PREDATOR[spell] and form ~= 31 then T.feralPct = PREDATOR[spell] end
             end
         end
     end
@@ -479,7 +516,15 @@ local function derive1(res, base, L, B, tal, sheet)
     local bestNow, bestSel = 1 + (apLeads and TL.bestPct or 0) / 100, 1 + (apLeads and TP.bestPct or 0) / 100
     local apNow = (1 + now.pct_ap / 100) * (1 + TL.apPct / 100) * bestNow
     local apSel = (1 + sel.pct_ap / 100) * (1 + TP.apPct / 100) * bestSel
-    d.ap = (L.ap / apNow - now.ap + sel.ap + dg("ap") + de("str") * L.apStr + de("agi") * L.apAgi
+    -- the weapon's part of a druid's attack power in a form: the client may name it among the
+    -- item's stats (fap), else it is counted from the damage per second as the server does
+    local function feral(set, T2)
+        local w = FERAL_AP[L.form or 0] and A.class() == "DRUID" and set.slots[16]
+        if not (w and w.classID == 2) then return 0 end
+        local v = (set.stats.fap or 0) > 0 and set.stats.fap or max(0, floor((w.dps or 0) * 14) - 767)
+        return v * (1 + T2.feralPct / 100)
+    end
+    d.ap = (L.ap / apNow - now.ap + sel.ap + dg("ap") + feral(res, TP) - feral(base, TL) + de("str") * L.apStr + de("agi") * L.apAgi
         + TP.ap - TL.ap + ofStat(TP, TL, "apOf") + ofArmor(TP, d.armor) - ofArmor(TL, L.armor)) * apSel
     local rapNow = (1 + now.pct_ap / 100) * (1 + TL.rapPct / 100) * bestNow
     local rapSel = (1 + sel.pct_ap / 100) * (1 + TP.rapPct / 100) * bestSel
@@ -637,18 +682,29 @@ local function derive1(res, base, L, B, tal, sheet)
     d.resil = L.resil + dg("resil") / per(CR_CRIT_TAKEN_MELEE)
     d.spen = L.spen + dg("spen") + TP.spen - TL.spen
     d.mp5 = (res.stats.mp5 or 0)
-    -- spirit regeneration grows with spirit and the square root of intellect
+    -- The client's two numbers (GetManaRegen) both hold what items, buffs and talents give per
+    -- 5 seconds, M; the spirit's part S is whole in the first and only its share in the second:
+    -- base = M + S, casting = M + S x share. S alone grows with the spirit and the square root of
+    -- the intellect, M goes by its own change. Replenishment is mana given from time to time:
+    -- the client's numbers never have it, so it is counted when it is chosen, not by difference.
     if L.usesMana and L.spi > 0 and L.int > 0 then
         local k = (eff.spi / L.spi) * sqrt(max(1, eff.int) / L.int)
-        local spiritNow = L.regenBase
-        local spiritNew = spiritNow * k
-        local castShare = 0
-        if spiritNow > 0 then castShare = max(0, min(1, (L.regenCast - (base.stats.mp5 or 0)) / spiritNow)) end
-        local shareNew = max(0, min(1, castShare + (TP.regenCast - TL.regenCast) / 100))
-        local flat = dg("mp5") + db("mp5") + (sel.replen * d.mana - now.replen * L.mana) / 100 + TP.mp5 - TL.mp5
-            + ofStat(TP, TL, "mp5Of")
-        d.regenOoc = spiritNew + flat
-        d.regenCast = L.regenCast + shareNew * spiritNew - castShare * spiritNow + flat
+        local share = max(0, min(1, TL.regenCast / 100))
+        if A.class() == "MAGE" then
+            -- "Магический доспех" lets the regeneration go on too: told by what is left once the
+            -- known part of M is off
+            local m = (base.stats.mp5 or 0) + (now.mp5 or 0)
+            if L.regenBase > m then share = max(share, min(1, (L.regenCast - m) / (L.regenBase - m))) end
+        end
+        local spirit
+        if share < .99 then spirit = (L.regenBase - L.regenCast) / (1 - share)
+        else spirit = L.regenBase - (base.stats.mp5 or 0) - (now.mp5 or 0) - TL.mp5 end
+        spirit = max(0, min(L.regenBase, spirit))
+        local shareNew = max(0, min(1, share + (TP.regenCast - TL.regenCast) / 100))
+        local flat = dg("mp5") + db("mp5") + TP.mp5 - TL.mp5 + ofStat(TP, TL, "mp5Of")
+            + ((B and B.enabled) and sel.replen * d.mana / 100 or 0)
+        d.regenOoc = L.regenBase + spirit * (k - 1) + flat
+        d.regenCast = L.regenCast + spirit * (shareNew * k - share) + flat
     else
         d.regenOoc, d.regenCast = 0, 0
     end
@@ -837,12 +893,12 @@ stats.SHORT = {str = "Сила", agi = "Ловк.", sta = "Выносл.", int =
     resil = "Уст.", spen = "Прон.", armor = "Броня", health = "Здор.", mana = "Мана", hp5 = "Здор./5", wdmg = "Урон"}
 local ORDER = {"str", "agi", "sta", "int", "spi", "ap", "rap", "fap", "sp", "crit", "hit", "haste", "exp", "arp",
     "mp5", "def", "dodge", "parry", "block", "bv", "resil", "spen", "armor", "health", "mana", "hp5", "wdmg"}
-function stats.short(st)
+function stats.short(st, labels)
     if not st then return "" end
     local parts = {}
     for _, k in ipairs(ORDER) do
         local v = st[k]
-        if v and v ~= 0 then parts[#parts + 1] = A.signed(v) .. " " .. (stats.SHORT[k] or k) end
+        if v and v ~= 0 then parts[#parts + 1] = A.signed(v) .. " " .. ((labels and labels[k]) or stats.SHORT[k] or k) end
     end
     return table.concat(parts, ", ")
 end

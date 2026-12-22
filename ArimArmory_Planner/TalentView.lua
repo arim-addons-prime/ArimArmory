@@ -98,7 +98,10 @@ local function buildTree(parent, tab, tt, readonly)
     tr.head.text:SetPoint("LEFT", tr.head, "LEFT", 22, 0)
     if not readonly then
         tr.head:RegisterForClicks("RightButtonUp")
-        tr.head:SetScript("OnClick", function() A.edit(function(p) talents.clear(planTalents(), tab) end) end)
+        tr.head:SetScript("OnClick", function()
+            if talents.points(planTalents(), tab) == 0 then return end
+            A.edit(function() talents.clear(planTalents(), tab) end, "таланты: сброс ветки «" .. tt.name .. "»")
+        end)
     end
     ui.tip(tr.head, tt.name, not readonly and "Правый щелчок - сбросить ветку." or nil)
     tr.buttons = {}
@@ -151,18 +154,22 @@ local function buildTree(parent, tab, tt, readonly)
         b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
         b:SetScript("OnClick", function(self, button)
             if self.readonly then talentTip(self) return end
-            local ok
+            -- a click that changes nothing (the last rank, a talent out of reach) is no edit:
+            -- the worn set does not turn into an unsaved one and the undo gets no empty step
+            local s, ok = planTalents(), nil
             if button == "RightButton" then
-                A.edit(function() ok = talents.remove(planTalents(), tab, tl.index) end)
-            else
-                if IsShiftKeyDown() then
-                    A.edit(function()
-                        local s = planTalents()
-                        while talents.add(s, tab, tl.index, limit()) do ok = true end
-                    end)
-                else
-                    A.edit(function() ok = talents.add(planTalents(), tab, tl.index, limit()) end)
+                if talents.rank(s, tab, tl.index) > 0 then
+                    A.edit(function() ok = talents.remove(planTalents(), tab, tl.index) end, "таланты: «" .. tl.name .. "»")
                 end
+            elseif talents.canAdd(s, tab, tl.index, limit()) then
+                local all = IsShiftKeyDown()
+                A.edit(function()
+                    local now = planTalents()
+                    repeat
+                        local added = talents.add(now, tab, tl.index, limit())
+                        ok = ok or added
+                    until not (all and added)
+                end, "таланты: «" .. tl.name .. "»")
             end
             if ok then PlaySound("igMainMenuOptionCheckBoxOn") end
             talentTip(self)
@@ -441,7 +448,9 @@ function A.buildTalents(f)
         bottom.groups[i] = b
     end
     bottom.note = ui.line(page, "small", 300)
-    bottom.clear = ui.button(page, "Сбросить все", function() A.edit(function() talents.clear(planTalents()) end) end)
+    bottom.clear = ui.button(page, "Сбросить все", function()
+        if talents.total(planTalents()) > 0 then A.edit(function() talents.clear(planTalents()) end, "таланты: сброс всех") end
+    end)
     bottom.clear:SetWidth(108); bottom.clear:SetHeight(20)
     bottom.glyphLabel = ui.text(page, "small")
     bottom.glyphLabel:SetText("Символы:")
@@ -468,7 +477,7 @@ function A.buildTalents(f)
     warn:SetScript("OnEnter", warnTip)
     warn:SetScript("OnLeave", function() GameTooltip:Hide() end)
     warn:SetScript("OnClick", function(self)
-        if planTalents() then A.edit(function() talents.dropInactive(planTalents()) end) end
+        if planTalents() then A.edit(function() talents.dropInactive(planTalents()) end, "таланты: убраны неактивные") end
         GameTooltip:Hide()
     end)
     warn:Hide()

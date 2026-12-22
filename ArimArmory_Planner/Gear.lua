@@ -209,15 +209,30 @@ end
 
 -- one slot of a unit: its entry, nil when there is no link (nothing, or still loading)
 function gear.readSlot(unit, def)
-    local link = GetInventoryItemLink(unit, def.slot)
+    local link, via = GetInventoryItemLink(unit, def.slot), "link"
     local e = items.parse(link)
+    if not e and unit ~= "player" and A.resolve then
+        link, via = A.resolve.probe(unit, def)
+        e = items.parse(link)
+    end
     if not e then return nil end
+    if unit ~= "player" and A.resolve then A.resolve.observed(unit, def.slot, e, via) end
     if def.extra and unit == "player" then e.extra = detectExtra(def.slot, e) end
     if def.extra and unit ~= "player" and lastGem(e) > 0 then
         local sock = items.sockets(e)
         if sock and lastGem(e) > #sock.colors then e.extra = true end
     end
     e.gemItems = gear.gemItemsOf(link)
+    for i = 1, 4 do
+        if (e.gems[i] or 0) > 0 and not (e.gemItems and e.gemItems[i]) then
+            local id = items.uniqueGem(e.gems[i])
+            if id then
+                e.gemItems = e.gemItems or {}
+                e.gemItems[i] = id
+            end
+        end
+    end
+    A.realm.link(link, "equipped", e)
     -- a worn gem tells which version of it this realm gives
     if e.gemItems then
         for i = 1, 4 do items.noteGemVersion(e.gemItems[i], e.gems[i]) end
@@ -393,15 +408,42 @@ end
 
 ---------------------------------------------------------------- planning rules
 -- puts an item into a slot; a two-hander empties the off hand (Titan's Grip aside)
+-- Returns the entry of the other hand when it had to go.
 function gear.put(g, slot, e)
     g[slot] = e
-    if not e then return end
-    local _, _, _, _, _, inv = items.info(e.id)
-    if slot == 16 and inv == 17 and A.class() ~= "WARRIOR" then g[17] = nil end
-    if slot == 17 and g[16] then
-        local _, _, _, _, _, mainInv = items.info(g[16].id)
-        if mainInv == 17 and A.class() ~= "WARRIOR" then g[16] = nil end
+    if not e or (slot ~= 16 and slot ~= 17) then return end
+    local main = g[16]
+    if not main or not g[17] then return end
+    local _, _, _, _, mainSub, mainInv = items.info(main.id)
+    if mainInv ~= 17 or (A.class() == "WARRIOR" and gear.twoInOne(mainSub)) then return end
+    local other = slot == 16 and 17 or 16
+    local gone = g[other]
+    g[other] = nil
+    return gone
+end
+-- "Хватка титана" (46917) holds a two-handed axe, mace, sword or, on Sirus, polearm in one
+-- hand. By the talents of the plan; true while they are not known.
+local GRIP, GRIP_SUB = 46917, {[1] = true, [5] = true, [6] = true, [8] = true}
+function gear.twoInOne(subID)
+    if subID and not GRIP_SUB[subID] then return false end
+    local T = A.talents
+    local tree, snap = T.tree(), T.counted(A.state.plan)
+    if not tree or not snap then return true end
+    for tab, tt in ipairs(tree) do
+        for _, tl in ipairs(tt.list) do
+            if ((snap.ranks[tab] or {})[tl.index] or 0) > 0 and T.spell(tab, tl.index, 1) == GRIP then return true end
+        end
     end
+    return false
+end
+-- The slot of a pair whose item the game would not let be worn beside the other one: the same
+-- unique item, or two of a kind only one of which may be worn (items.sockets reads it)
+local PAIR = {[11] = 12, [12] = 11, [13] = 14, [14] = 13, [16] = 17, [17] = 16}
+gear.PAIR = PAIR
+function gear.clash(a, b)
+    if not (a and b and a.id and b.id) or a.id == 0 or b.id == 0 then return false end
+    local x, y = items.sockets(a), items.sockets(b)
+    return x ~= nil and y ~= nil and x.unique ~= nil and x.unique == y.unique
 end
 
 -- A new item in a slot keeps the gems of the one before, laid out for that one's
@@ -475,6 +517,19 @@ end
 -- a jeweler's gem, a ring enchant, the smith's socket, a "for yourself" enchant - is marked
 -- (slot.warn.prof, noProf on the enchant / socket) and left out of the sums.
 function gear.compute(g, profs)
+    -- a second piece of a unique item: shown and marked, nothing of it is in the sums
+    for _, slot in ipairs({12, 14, 17}) do
+        if gear.clash(g[PAIR[slot]], g[slot]) then
+            local rest = {}
+            for k, v in pairs(g) do if k ~= slot then rest[k] = v end end
+            local r = gear.compute(rest, profs)
+            local s = gear.compute({[slot] = g[slot]}, profs).slots[slot]
+            s.warn = {dup = true}
+            r.slots[slot] = s
+            r.warn.dup = (r.warn.dup or 0) + 1
+            return r
+        end
+    end
     local r = {stats = {}, slots = {}, metas = {}, sets = {}, missing = 0,
         warn = {ench = 0, gem = 0, socket = 0, bonus = 0, prof = 0}}
     local function lacks(skill) return profs ~= nil and (skill or 0) > 0 and profs[skill] == false end

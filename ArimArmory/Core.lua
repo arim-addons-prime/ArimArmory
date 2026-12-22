@@ -162,7 +162,7 @@ end
 A.defaults = {
     style = "strict",       -- blizzard | strict
     scale = 100,            -- window scale, percent
-    opacity = nil,          -- background opacity, percent; nil = the style's own
+    opacity = 85,           -- default background opacity, percent
     charButton = true,      -- button under the character window
     minimap = true,         -- button on the minimap
     minimapAngle = 200,     -- its place around the minimap, degrees
@@ -176,7 +176,7 @@ A.defaults = {
     itemFont = nil,         -- item name font size; nil = the style's own
     enchFont = nil,         -- enchant line font size; nil = the style's own
     gemSize = nil,          -- gem icons in the slot rows, pixels; nil = default
-    showFuture = false,     -- list items above the realm's current progress
+    showKeys = false,       -- allow Mythic+ in item lists only
     sheet = true,           -- stats as the game's character window counts them (no hidden talent bonuses)
 }
 local enums = {
@@ -189,7 +189,7 @@ local ranges = {
     itemFont = {8, 16, true}, enchFont = {8, 16, true}, gemSize = {10, 24, true},
 }
 local bools = {charButton = true, minimap = true, compact = true, model = true, showHidden = true, hideBonusWarn = true,
-    showFuture = true, sheet = true}
+    showKeys = true, sheet = true}
 
 local function valid(key, v)
     if v == nil then return false end
@@ -209,10 +209,6 @@ function A.opt(key)
         if ranges[key] then return tonumber(stored) end
         return stored
     end
-    if key == "opacity" then
-        local t = A.themeByKey and A.themeByKey[A.opt("style")]
-        return t and t.opacity or 90
-    end
     return A.defaults[key]
 end
 
@@ -226,6 +222,11 @@ end
 -- The client tables (the planner's Data.lua) are built when first read and dropped again
 -- when the addon has not been used for a while, so a closed window costs little memory.
 -- A part is the source of its table (a string costs less than the compiled builder).
+-- Local Sirus data corrections applied on each lazy load, including after idle.
+-- Tailoring cloak embroidery procs have a +1 Spirit placeholder in the DBC.
+-- Do not strip real static bonuses from other enchants that also proc.
+local embroidery = {[3722]=true, [3728]=true, [3730]=true, [4116]=true, [4117]=true, [4118]=true}
+function A.isEmbroidery(id) return embroidery[id] == true end
 local built = {}
 A.data = setmetatable({}, {__index = function(_, k)
     local v = built[k]
@@ -236,6 +237,25 @@ A.data = setmetatable({}, {__index = function(_, k)
             v = assert(loadstring(make, "=ArimArmory data " .. tostring(k)))()
         else
             v = make()
+        end
+        -- The spells behind a bonus "+40 к силе атаки" name the melee and the ranged part apart
+        -- (auras 99 and 124), so the data holds both. In this addon ap is for both weapons, as
+        -- on an item, and rap is what the ranged one gets besides: the same 40 must not be there twice.
+        local function once(s)
+            if s and s.ap and s.rap then
+                local rest = s.rap - s.ap
+                s.rap = rest ~= 0 and rest or nil
+            end
+        end
+        if k == "ench" then for _, e in pairs(v) do once(e[2]) end end
+        if k == "sets" then for _, s in pairs(v) do for _, b in ipairs(s[3]) do once(b[4]) end end end
+        local delta = A.gemPatch and A.gemPatch[k]
+        if delta then for id, value in pairs(delta) do v[id] = value end end
+        if k == "ench" then
+            for id in pairs(embroidery) do
+                local e = v[id]
+                if e and e[3] == "p" and e[2] and e[2].spi == 1 then e[2].spi = nil end
+            end
         end
         built[k] = v
     end
@@ -536,6 +556,11 @@ SlashCmdList["ARIMARMORY"] = function(msg)
         A.print("Положение окон сброшено.")
     elseif msg == "help" or msg == "?" then
         A.print("/armory - окно, /armory reset - вернуть окно на место, /armory equip <имя> - надеть набор")
+        A.print("/aa content обновляет каталог мира. /aa retry повторяет осмотр открытого набора.")
+    elseif msg == "content" or msg == "контент" then
+        if A.loadPlanner and A.loadPlanner() and A.items then A.items.contentStatus() end
+    elseif msg == "retry" then
+        if A.loadPlanner and A.loadPlanner() and A.inspectAgain then A.inspectAgain() end
     elseif msg:find("^debug") then
         if A.debugDump then A.debugDump(tonumber(msg:match("(%d+)"))) end
     elseif msg:find("^equip ") then

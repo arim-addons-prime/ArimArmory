@@ -383,6 +383,20 @@ local function statEntries()
     local hidden = A.db.hiddenStats
     local showHidden = A.opt("showHidden")
     local hiddenGroups = A.hiddenGroups()
+    -- numbers that are not whole yet say so: slots of an inspected player the game did not
+    -- show, items whose data is still on the way
+    local unread = 0
+    for _ in pairs(S.plan.unread or {}) do unread = unread + 1 end
+    if unread > 0 then
+        out[#out + 1] = {kind = "text", label = "Без " .. unread .. " " .. A.plural(unread, "слота", "слотов", "слотов") .. ": вещи не прочитаны", color = t.c.gold,
+            tip = function(tip)
+                tip:SetText("Числа неполные", 1, .82, 0)
+                tip:AddLine("Сервер не прислал часть вещей этого игрока, их характеристик в сумме нет. Какие слоты - строка под экипировкой.", .82, .86, .89, true)
+            end}
+    end
+    if (S.res.missing or 0) > 0 then
+        out[#out + 1] = {kind = "text", label = "Загружаются вещи: " .. S.res.missing .. ", числа еще изменятся", color = t.c.dim}
+    end
     for _, g in ipairs(stats.orderedGroups()) do
         local rows = {}
         local groupHidden = hiddenGroups[g.key] and true or nil
@@ -1167,6 +1181,59 @@ function side.select(key)
 end
 A.selectSide = side.select
 
+-- One hit area. The position of the thumb and the selected label both
+-- indicate the current mode, including when the theme or tab changes.
+local function makeModeSwitch(parent)
+    local b = CreateFrame("Button", "ArimArmoryStatMode", parent)
+    b:SetWidth(SIDE_W - 8); b:SetHeight(22)
+    b:RegisterForClicks("LeftButtonUp")
+    local border = ui.solid(b, "BACKGROUND")
+    border:SetWidth(38); border:SetHeight(16); border:SetPoint("CENTER", b, "CENTER", -13, 0)
+    local track = ui.solid(b, "BORDER")
+    track:SetPoint("TOPLEFT", border, "TOPLEFT", 1, -1)
+    track:SetPoint("BOTTOMRIGHT", border, "BOTTOMRIGHT", -1, 1)
+    local thumb = ui.solid(b, "ARTWORK")
+    thumb:SetWidth(14); thumb:SetHeight(10)
+    local left = ui.line(b, "small", 103)
+    left:SetPoint("RIGHT", border, "LEFT", -8, 0); left:SetJustifyH("RIGHT")
+    left:SetText("Тултип WoW")
+    local right = ui.line(b, "small", 129)
+    right:SetPoint("LEFT", border, "RIGHT", 8, 0); right:SetJustifyH("LEFT")
+    right:SetText("Настоящие статы")
+    function b:Set(value)
+        self.value = value
+        local t = A.theme
+        if not t then return end
+        local real = value == "real"
+        local point = real and "RIGHT" or "LEFT"
+        thumb:ClearAllPoints()
+        thumb:SetPoint(point, track, point, real and -2 or 2, 0)
+        ui.tint(border, self.over and t.c.ink or (real and t.c.accent or t.c.dim))
+        ui.tint(track, real and "72531b" or "292d35")
+        ui.tint(thumb, real and t.c.accent or t.c.ink)
+        left:SetTextColor(A.rgb(real and t.c.dim or t.c.accent))
+        right:SetTextColor(A.rgb(real and t.c.accent or t.c.dim))
+        self.tipTitle = real and "Настоящие статы" or "Тултип WoW"
+        self.tipBody = (real and "Боевые значения с талантами, баффами и эффектами на цели. Меткость разделена по источникам. Крит заклинаний берётся по лучшей школе."
+            or "Значения для сверки с окном персонажа. Меткость и скорость от рейтинга. Для заклинаний берётся наименьшее значение по школам.")
+            .. (real and "\nНажмите для сверки с окном WoW." or "\nНажмите для расчёта боевых значений.")
+    end
+    b:SetScript("OnClick", function(self, button)
+        if button == "RightButton" then return end
+        local sheet = not stats.sheetMode()
+        A.setOpt("sheet", sheet)
+        self:Set(sheet and "sheet" or "real")
+        GameTooltip:Hide()
+        PlaySound(sheet and "igMainMenuOptionCheckBoxOff" or "igMainMenuOptionCheckBoxOn")
+        A.refresh()
+    end)
+    b:SetScript("OnEnter", function(self) self.over = true; self:Set(self.value) end)
+    b:SetScript("OnLeave", function(self) self.over = nil; self:Set(self.value) end)
+    ui.tip(b, "Режим расчёта")
+    b:Set(stats.sheetMode() and "sheet" or "real")
+    return b
+end
+
 function A.buildSide(f)
     panel = CreateFrame("Frame", nil, f)
     panel:SetWidth(SIDE_W)
@@ -1201,18 +1268,7 @@ function A.buildSide(f)
     pinBtn = ui.iconButton(panel, "unlock", 18, function() A.pinStats(not A.statsPinned()) end)
     pinBtn:SetPoint("LEFT", eyeToggle, "RIGHT", 4, 0)
     ui.tip(pinBtn, "Зафиксировать статы")
-    -- the way of counting (Stats.lua, stats.sheetMode): a switch of two, for both tabs, on a
-    -- row of its own under them
-    modeSwitch = ui.segmented(panel, SIDE_W - 8, {
-        {"sheet", "Тултип WoW", "Каждое число такое, каким его покажет стандартное окно персонажа: можно сверять один в один. "
-            .. "Игра не показывает там меткость от талантов и аур, скорость от талантов, аур и баффов (только от рейтинга), "
-            .. "дебаффы на цели и свои ауры от талантов, пока они не висят, а крит и силу заклинаний берет по школе с наименьшим значением."},
-        {"real", "Настоящие статы", "Реальные значения в бою: меткость в три строки (рейтинг, + таланты, + баффы), скорость со всеми "
-            .. "множителями, крит заклинаний по лучшей школе (со значком школы), дебаффы на цели, свои ауры от талантов."},
-    }, function(key)
-        A.setOpt("sheet", key == "sheet")
-        A.refresh()
-    end)
+    modeSwitch = makeModeSwitch(panel)
     modeSwitch:SetPoint("TOPLEFT", panel, "TOPLEFT", 0, -26)
     -- the comparison: two pickers, a swap and the column captions (made on its first visit)
     A.compare.build(panel)
