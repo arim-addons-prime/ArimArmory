@@ -2,7 +2,8 @@
 ## Title: Arim Armory Database
 ## Notes: Базы и окно Arim Armory (вещи, чары, камни, комплекты, таланты, расчеты). Загружается само при первом открытии окна.
 ## Author: Arim
-## Version: 1.9.1
+## Version: 1.9.2
+## X-Sirus-Update: https://github.com/arim-addons-prime/ArimArmory/tree/main/ArimArmory_Planner
 ## Dependencies: ArimArmory
 ## LoadOnDemand: 1
 Data.lua
