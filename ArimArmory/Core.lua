@@ -176,7 +176,7 @@ A.defaults = {
     itemFont = nil,         -- item name font size; nil = the style's own
     enchFont = nil,         -- enchant line font size; nil = the style's own
     gemSize = nil,          -- gem icons in the slot rows, pixels; nil = default
-    showKeys = false,       -- allow Mythic+ in item lists only
+    showKeys = true,        -- keystone gear in the item lists (only the levels the realm gives)
     sheet = true,           -- stats as the game's character window counts them (no hidden talent bonuses)
 }
 local enums = {
