@@ -54,7 +54,7 @@ share.cut = cut
 -- the name as the chat carries it: no brackets, no pipes, no braces (the chat frame turns
 -- {череп} into a texture, inside the link too, and the link breaks)
 function share.nameOf(name)
-    local n = cut((presets.cleanName(name):gsub("[%[%]{}]", "")), 48):gsub("^%s+", ""):gsub("%s+$", "")
+    local n = cut((presets.cleanName(name):gsub("[%[%]{}]", "")), 48):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
     return n ~= "" and n or "Набор"
 end
 function share.token(name) return "[" .. TAG .. share.nameOf(name) .. "]" end
@@ -378,7 +378,7 @@ function share.filter(_, event, msg, author, ...)
     if type(sender) ~= "string" or sender == "" or sender:find("[:|]") then return false end
     -- a hand-typed name with braces stays text: its icon tag would land inside the link
     local out = msg:gsub("%[" .. TAG .. "([^%[%]|{}]+)%]", function(name)
-        name = name:gsub("^%s+", ""):gsub("%s+$", "")
+        name = name:gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
         if name ~= "" and #name <= MAX_NAME then return linkOf(sender, name) end
     end)
     if out == msg then return false end

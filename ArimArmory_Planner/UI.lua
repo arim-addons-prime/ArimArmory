@@ -408,10 +408,11 @@ end
 -- the first word stays whole, the others lose their ends (an abbreviation ends on a
 -- consonant, as Russian ones do) until the name fits; little words go last.
 local CHAR = "[%z\1-\127\194-\244][\128-\191]*"
+-- (words are split at plain spaces, never by %s: some locales count the second byte of "Р" as one)
 local SOFT = {}     -- an abbreviation does not end on these
 for c in ("аеёиоуыэюяйьъАЕЁИОУЫЭЮЯЙЬЪaeiouyAEIOUY"):gmatch(CHAR) do SOFT[c] = true end
 local LITTLE = {}
-for w in ("и в во с со к ко у о об от из за на по до для без под над при про of the and"):gmatch("%S+") do LITTLE[w] = true end
+for w in ("и в во с со к ко у о об от из за на по до для без под над при про of the and"):gmatch("[^ \t\r\n]+") do LITTLE[w] = true end
 
 local function letters(s)
     local out = {}
@@ -432,10 +433,10 @@ function A.shortName(name, fits)
     fits = fits or function(s) return #letters(s) <= 18 end
     if fits(name) then return name end
     -- "Аркус, большой посох Антонидаса": the own name before the comma says it all
-    local own = name:match("^(.-),%s")
+    local own = name:match("^(.-),[ \t\r\n]")
     if own and own ~= "" then return A.shortName(own, fits) end
     local words = {}
-    for w in name:gmatch("%S+") do words[#words + 1] = w end
+    for w in name:gmatch("[^ \t\r\n]+") do words[#words + 1] = w end
     if #words < 2 then return name end
     local function build(k, dropLittle)
         local out = {words[1]}
@@ -534,6 +535,35 @@ end
 A.tipItem = tipItem
 
 local slotRows = {}
+
+-- a slot changed from a list of another slot: its icon flashes, so the eye finds it
+local flash
+function A.flashSlot(slot)
+    local r = slotRows[slot]
+    if not r or not r:IsVisible() then return end
+    if not flash then
+        flash = CreateFrame("Frame", nil, r.icon)
+        flash.tex = flash:CreateTexture(nil, "OVERLAY")
+        flash.tex:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
+        flash.tex:SetBlendMode("ADD")
+        flash.tex:SetPoint("CENTER", flash, "CENTER", 0, 0)
+        flash.tex:SetVertexColor(1, .82, .2)
+        flash:SetScript("OnUpdate", function(self, dt)
+            self.t = self.t + dt
+            if self.t >= 1.5 then self:Hide() return end
+            -- two pulses, the second one fades away
+            self:SetAlpha(abs(math.cos(self.t * math.pi / .75)) * (1 - self.t / 1.5 * .6))
+        end)
+    end
+    flash:SetParent(r.icon)
+    flash:SetFrameLevel(r.icon:GetFrameLevel() + 3)
+    flash:ClearAllPoints(); flash:SetAllPoints(r.icon)
+    local size = (r.icon:GetWidth() or 36) * 1.8
+    flash.tex:SetWidth(size); flash.tex:SetHeight(size)
+    flash.t = 0
+    flash:SetAlpha(1)
+    flash:Show()
+end
 
 local function slotMenu(row)
     local def = row.def

@@ -853,6 +853,8 @@ local function showList(list)
     openList = list
 end
 ui.listOpen = function() return openList end
+-- any frame shown the same way: a click elsewhere or Esc closes it
+ui.popup = showList
 function ui.dropdown(parent, width, options, onChange)
     local d = ui.button(parent, "", function(self)
         if openList == self.list then ui.closeDropdowns(); return end

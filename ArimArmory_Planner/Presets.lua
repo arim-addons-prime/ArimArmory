@@ -22,7 +22,7 @@ function presets.byName(name)
 end
 
 local function cleanName(name)
-    name = tostring(name or ""):gsub("[|;\r\n]", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    name = tostring(name or ""):gsub("[|;\r\n]", " "):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
     if name == "" then name = "Набор" end
     -- 48 bytes, without half a letter at the end
     name = name:sub(1, 48)
@@ -134,7 +134,7 @@ end
 
 -- returns plan or nil, error text
 function presets.import(text)
-    text = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    text = tostring(text or ""):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
     local ver, name, class, gearText, talentText = text:match("^(AA%d);([^;]*);([^;]*);([^;]*);?(.*)$")
     if ver and ver ~= "AA1" and ver ~= "AA2" then return nil, "Строка из более новой версии Arim Armory: обновите аддон." end
     if not ver then return nil, "Это не строка набора Arim Armory." end

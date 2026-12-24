@@ -380,7 +380,7 @@ local ENDINGS = {"ыми", "ими", "ого", "его", "ому", "ему", "и
     "ую", "юю", "ых", "их", "ым", "им", "ом", "ем", "ам", "ям", "ах", "ях", "а", "я", "ы", "и", "о", "е", "у", "ю", "ь", "й"}
 function A.searchWords(text)
     local out = {}
-    for w in A.lower(text):gmatch("%S+") do
+    for w in A.lower(text):gmatch("[^ \t\r\n]+") do
         for _, e in ipairs(ENDINGS) do
             if #w - #e >= 6 and w:sub(-#e) == e then w = w:sub(1, -#e - 1) break end
         end
@@ -549,7 +549,7 @@ SLASH_ARIMARMORY1 = "/armory"
 SLASH_ARIMARMORY2 = "/aa"
 SLASH_ARIMARMORY3 = "/арсенал"
 SlashCmdList["ARIMARMORY"] = function(msg)
-    msg = A.lower(msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    msg = A.lower(msg or ""):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
     if msg == "reset" then
         A.resetPos("main"); A.resetPos("picker")
         if A.window then A.restorePos(A.window, "main", 0, 300) end

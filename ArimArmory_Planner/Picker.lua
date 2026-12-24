@@ -12,6 +12,8 @@ local band, lshift = bit.band, bit.lshift
 local PW, PH = 380, 624
 local ROW_H, ROWS = 24, 19
 local LIST_TOP = 124
+-- the item list has one more row of filters, the tiers
+local ITEM_TOP, ITEM_ROWS = 148, 18
 -- the gem chooser is narrower and denser: short names, stat ticks above the list
 local GEM_W, GEM_ROW_H, GEM_ROWS, GEM_TOP = 350, 20, 21, 164
 local GEM_COLS = 4
@@ -62,6 +64,60 @@ local function itemPickText(pick, long)
     local out = {}
     for _, s in ipairs(ITEM_STATS) do if pick[s[1]] then out[#out + 1] = long and s[2] or s[3] end end
     return table.concat(out, long and ", " or "+")
+end
+
+---------------------------------------------------------------- the tiers and the class
+-- The tiers ticked under the source ({["4.3"] = true}) stay from slot to slot: a set is put
+-- together piece by piece. A slot no piece of them goes to (a ring) opens without them, and
+-- what is ticked there is for that slot alone.
+local function tierPick()
+    if P.tierSlot ~= P.slot and items.indexReady() then
+        P.tierSlot, P.tiersHere = P.slot, nil
+        P.tiersOff = P.tiers ~= nil and not items.slotHasTier(P.slot, P.tiers)
+    end
+    if P.tiersOff then return P.tiersHere end
+    return P.tiers
+end
+local function setTiers(pick)
+    if pick and not next(pick) then pick = nil end
+    if P.tiersOff then P.tiersHere = pick else P.tiers = pick end
+end
+local function toggleTier(key)
+    local pick = {}
+    for k in pairs(tierPick() or pick) do pick[k] = true end
+    pick[key] = not pick[key] or nil
+    setTiers(pick)
+end
+local function tierNames(pick)
+    local out = {}
+    for _, step in ipairs(items.tierSteps()) do if pick[step.key] then out[#out + 1] = step.label end end
+    return table.concat(out, ", ")
+end
+
+local ARMOR_NAMES = {{1, "Ткань"}, {2, "Кожа"}, {3, "Кольчуга"}, {4, "Латы"}}
+-- The ticks of the armor types: {[type] = true}. With the class's gear only, its own type at
+-- first; for the gear of every class (A.cdb.anyClass) they are kept apart, all of them on.
+local function armorTicks()
+    local any = A.cdb.anyClass
+    local c = A.cdb[any and "armorAny" or "armor"]
+    if type(c) ~= "table" or not next(c) then
+        c = any and {[1] = true, [2] = true, [3] = true, [4] = true} or {[items.ARMOR[A.class()] or 4] = true}
+        A.cdb[any and "armorAny" or "armor"] = c
+    end
+    return c
+end
+-- the armor types listed; nil: all of them, and the pieces without a type
+function A.armorChoice()
+    local c, own = armorTicks(), items.ARMOR[A.class()] or 4
+    if A.cdb.anyClass then
+        for _, a in ipairs(ARMOR_NAMES) do if not c[a[1]] then return c end end
+        return nil
+    end
+    -- the class cannot wear the heavier ones: a tick left there does not count
+    local out = {}
+    for k, v in pairs(c) do if v and k <= own then out[k] = true end end
+    if not next(out) then out[own] = true end
+    return out
 end
 
 ---------------------------------------------------------------- which enchants fit an item
@@ -223,7 +279,7 @@ local function cutWord(w)
 end
 local function gemShortName(g)
     local words = {}
-    for w in (g.name or ""):gmatch("%S+") do words[#words + 1] = w end
+    for w in (g.name or ""):gmatch("[^ \t\r\n]+") do words[#words + 1] = w end
     if g.black then
         local keep = {}
         for i, w in ipairs(words) do
@@ -279,7 +335,7 @@ end
 local function gemList()
     local color = socketColor()
     local filter = P.gemFilter or "fit"
-    local text = (P.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local text = (P.text or ""):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
     -- a number is the gem's item or enchant id, or a value of its bonus ("30")
     local textId = tonumber(text)
     local words = A.searchWords(text)
@@ -324,12 +380,219 @@ end
 ---------------------------------------------------------------- data for the list
 local function current() return S.plan and S.plan.gear[P.slot] end
 
+---------------------------------------------------------------- the gear of the other slots
+-- After the slot's own list comes everything else that passes the same filters, by slot. It
+-- is made in the background (items.otherSlots reads the whole index); the rows are made when
+-- they are painted, as there may be thousands.
+--   tail: {key, filters = what it was made for, busy = nothing to show yet, n = items,
+--     list = {{slot, n} (a caption) or an item id, ...}, home = {[i] = the slot of the item},
+--     later, held, ask, unread as items.otherSlots gives them}
+local tail, tailJob, tailWorker
+local paintRows
+local wishRev, statRev = 0, 0
+A.listen("WISH_CHANGED", function() wishRev = wishRev + 1 end)
+local GROUP_NAME = {[11] = "Кольца", [13] = "Аксессуары"}
+local LOAD_STATS = 200               -- how many items' stats one click asks the server for
+
+local function setKey(t)
+    if not t then return "-" end
+    local k = {}
+    for x, v in pairs(t) do if v then k[#k + 1] = tostring(x) end end
+    table.sort(k)
+    return table.concat(k, ",")
+end
+local function finishTail()
+    local job = tailJob
+    tailJob = nil
+    local res = job.res
+    local t = {key = job.key, filters = job.filters, n = res.n, later = res.later, list = {}, home = {}, held = res.held,
+        ask = res.ask, unread = res.unread}
+    for _, g in ipairs(res.groups) do
+        t.list[#t.list + 1] = {slot = g.slot, n = #g.ids}
+        for _, id in ipairs(g.ids) do
+            t.list[#t.list + 1] = id
+            t.home[#t.list] = g.slot
+        end
+    end
+    tail = t
+    if f and f:IsShown() and P.tailOn then paintRows() end
+end
+local function stopTail()
+    tail, tailJob = nil, nil
+    if tailWorker then tailWorker:SetScript("OnUpdate", nil) end
+end
+local function startTail(opt)
+    P.tailOn = true
+    local filters = table.concat({P.slot, tostring(opt.any), setKey(opt.armor), A.lower(opt.text or ""), setKey(opt.tiers),
+        tostring(opt.instance), tostring(opt.encounter), tostring(opt.diff), setKey(opt.stats), tostring(P.showHeld), A.class()}, "|")
+    local key = table.concat({filters, items.listStamp(), wishRev, statRev, tostring(A.opt("showKeys")), tostring(A.class() == "WARRIOR" and gear.twoInOne())}, "|")
+    if tailJob then
+        if tailJob.key == key then return end
+    elseif tail and tail.key == key then return end
+    -- the same list with newer data: the old rows stay until the new ones are ready
+    if not tail or tail.filters ~= filters then tail = {filters = filters, busy = true, n = 0, later = 0, list = {}, home = {}, held = {}, ask = {}, unread = {}} end
+    local res, step = items.otherSlots(P.slot, opt)
+    tailJob = {key = key, filters = filters, res = res, step = step}
+    if not tailWorker then tailWorker = CreateFrame("Frame") end
+    tailWorker:SetScript("OnUpdate", function(self)
+        local clock = type(debugprofilestop) == "function" and debugprofilestop
+        local t0, n = clock and clock() or 0, 0
+        repeat
+            if not tailJob then self:SetScript("OnUpdate", nil) return end
+            if tailJob.step() then
+                self:SetScript("OnUpdate", nil)
+                finishTail()
+                return
+            end
+            n = n + 1
+        until (clock and clock() - t0 > 6) or (not clock and n >= 20)
+    end)
+end
+
+-- the stats of the items the filter could not judge: the best of them are asked for, the
+-- list is made again as they come
+local function loadStats()
+    local n = 0
+    P.statAsked = {}
+    for _, id in ipairs(tail and tail.unread or {}) do
+        if n >= LOAD_STATS then break end
+        n = n + 1
+        P.statAsked[n] = id
+        items.requestLater(id)
+    end
+    paintRows()
+end
+local function statsLeft()
+    local n = 0
+    for _, id in ipairs(P.statAsked or {}) do if not items.loaded(id) and not items.failed(id) then n = n + 1 end end
+    return n
+end
+local statsCame = A.debounce(1, function()
+    if not (f and f:IsShown() and P.mode == "item" and P.statAsked) then return end
+    statRev = statRev + 1
+    if statsLeft() == 0 then P.statAsked = nil end
+    A.fillPicker(true)
+end)
+
+-- another slot's list with the same search
+local function openSlot(slot)
+    local text = P.text or ""
+    A.openPicker("item", slot)
+    if text ~= "" then
+        P.text = text
+        search:SetText(text)
+        A.fillPicker()
+    end
+end
+
+-- the slots an item may go to: both of a pair for a ring, a trinket, a weapon either hand holds
+local function slotsFor(id, home)
+    local _, _, _, classID, subID, inv = items.info(id)
+    if inv == 11 or inv == 12 then return {home, gear.PAIR[home]} end
+    if (inv == 13 or inv == 17) and items.usable(classID, subID, inv, 17, nil, nil, A.cdb.anyClass) then return {16, 17} end
+    return {home}
+end
+local function inSlots(id, slots)
+    for _, slot in ipairs(slots) do
+        local e = S.plan and S.plan.gear[slot]
+        if e and e.id == id then return true end
+    end
+    return false
+end
+
+-- the rows after the slot's own: an empty one, the banner, the items (or what there is to say)
+local function tailCount()
+    if not P.tailOn or not tail then return 0 end
+    if tail.busy then return 2 end
+    return 2 + max(#tail.list, 1) + (tail.unread[1] and 1 or 0) + (tail.later > 0 and 1 or 0)
+end
+local function rowCount() return #(P.data or {}) + tailCount() end
+local EMPTY_ROW = {blank = true}
+local function rowAt(i)
+    local data = P.data or {}
+    if i <= #data then return data[i] end
+    i = i - #data
+    if i > tailCount() then return nil end
+    if i == 1 then return EMPTY_ROW end
+    local t = A.theme
+    if i == 2 then
+        return {banner = true, label = "Вещи для других слотов", right = tail.busy and "считаю..." or A.num(tail.n),
+            tip = "Все остальное под те же поиск и фильтры. Щелчок по вещи надевает ее туда, где ей место. "
+                .. "Для колец, аксессуаров и оружия, которое берут в любую руку, аддон спросит, в какой слот."}
+    end
+    i = i - 2
+    local x = tail.list[i]
+    if type(x) == "table" then
+        local def = A.slotDef[x.slot]
+        local name = GROUP_NAME[x.slot] or def.name
+        return {group = x.slot, label = name, color = t.c.accent, icon = def.emptyIcon, right = A.num(x.n),
+            tip = "Щелчок - открыть список этого слота с тем же поиском.", act = function() openSlot(x.slot) end}
+    elseif x then
+        local name, q, ilvl = items.summary(x)
+        local keyItem = items.isKeystone(x, name)
+        local held = tail.held[x]
+        local wl = P.wishes
+        local _, exact
+        if wl then _, exact = items.wishOf(x, name, wl) end
+        return {id = x, other = tail.home[i], label = name, color = held and t.c.dim or A.qualityHex(q), keyItem = keyItem,
+            right = keyItem and ("М+ " .. tostring(ilvl or "?")) or (ilvl and tostring(ilvl) or ""), tier = items.tierOf(x),
+            chosen = inSlots(x, slotsFor(x, tail.home[i])), wish = exact, held = held}
+    elseif i == 1 then
+        return {label = "Под эти фильтры для других слотов ничего нет", color = t.c.dim}
+    end
+    -- after the items: what is not out yet, what the stat filter could not judge
+    if i == max(#tail.list, 1) + 1 and tail.later > 0 then
+        return {label = "Еще не вышли: " .. A.num(tail.later) .. ". Показать", color = t.c.accent,
+            tip = "Вещи для других слотов, которых на вашем мире пока неоткуда получить. Они появятся серыми, в конце каждого слота.",
+            act = function() P.showHeld = true; A.fillPicker(true) end}
+    end
+    local left = P.statAsked and statsLeft() or 0
+    if left > 0 then return {label = "Загружаю характеристики, осталось: " .. A.num(left), color = t.c.dim,
+        tip = "Данные вещей приходят с сервера понемногу, список дополнится сам."} end
+    return {label = "Статы не проверены у вещей: " .. A.num(#tail.unread) .. ". Загрузить", color = t.c.accent, act = loadStats,
+        tip = "Характеристики этих вещей игра еще не получала с сервера, поэтому под отметки они не попали. "
+            .. "Щелчок запросит " .. LOAD_STATS .. " лучших по уровню."}
+end
+-- The rows on screen whose classes were not known: the answer is there by now, or it is
+-- asked for. Another class's piece goes, as it does in the slot's own list.
+local function settleTail()
+    P.tailWait = nil
+    if not P.tailOn or not tail or not next(tail.ask) then return end
+    local first = (P.offset or 0) - #(P.data or {}) - 2
+    local i = max(1, first + 1)
+    while i <= #tail.list and i <= first + (P.rows or ROWS) do
+        local id = tail.list[i]
+        if type(id) == "number" and tail.ask[id] then
+            local fit, never = items.classFits(id, A.class(), true)
+            if fit == false then
+                local h = i
+                while type(tail.list[h]) == "number" do h = h - 1 end
+                local head = tail.list[h]
+                head.n, tail.n = head.n - 1, tail.n - 1
+                table.remove(tail.list, i)
+                for k = i, #tail.list do tail.home[k] = tail.home[k + 1] end
+                tail.home[#tail.list + 1] = nil
+                if head.n == 0 then
+                    table.remove(tail.list, h)
+                    for k = h, #tail.list do tail.home[k] = tail.home[k + 1] end
+                    tail.home[#tail.list + 1] = nil
+                    i = h
+                end
+            else
+                if fit or never then tail.ask[id] = nil else items.requestLater(id); P.tailWait = true end
+                i = i + 1
+            end
+        else i = i + 1 end
+    end
+end
+
 local filterState, resetFilters      -- what is set in the list shown, back to the defaults (below)
 local function build()
     local t = A.theme
     local data = {}
     local def = A.slotDef[P.slot]
     local e = current()
+    P.tailOn = nil
     if P.mode == "item" then
         if e then data[#data + 1] = {special = "clear", label = "Снять предмет", color = t.c.dim} end
         local worn = S.equipped and S.equipped[P.slot]
@@ -345,7 +608,8 @@ local function build()
             items.buildIndex(function() if f and f:IsShown() then A.fillPicker() end end)
         else
             -- the ticked stats and the ArimLoot wishes (listed first, with a star); other
-            -- classes' set pieces left out unless ticked, but never the worn or planned item
+            -- classes' set pieces left out with the class's gear only, but never the worn or
+            -- planned item
             local pick, wl = itemPick(), items.wishlist()
             local keep = {}
             if worn then keep[worn.id] = true end
@@ -353,10 +617,14 @@ local function build()
             -- what is not out yet is listed, under a caption, when a search asks for it (as for
             -- enchants and gems) or after a click on its count under the list
             local words = A.searchWords(P.text or "")
-            local ids, later, waiting, wished, others, note, held, keyed = items.candidates(P.slot, {armor = A.armorChoice(), text = P.text,
+            local opt = {armor = A.armorChoice(), any = A.cdb.anyClass, text = P.text, tiers = tierPick(),
                 instance = P.inst, encounter = P.enc, diff = P.diff, stats = pick, wish = wl,
-                ownSets = not A.cdb.otherSets, keep = keep, held = words ~= nil or P.showHeld})
-            P.total, P.later, P.waiting, P.others = #ids, later, waiting, others
+                ownSets = not A.cdb.anyClass, keep = keep, held = words ~= nil or P.showHeld, heldOther = P.showHeld}
+            local ids, later, waiting, wished, others, note, held, keyed = items.candidates(P.slot, opt)
+            P.total, P.later, P.waiting, P.others, P.wishes = #ids, later, waiting, others, wl
+            startTail(opt)
+            -- found by its number, but worn elsewhere: it is below, among the other slots
+            if note and note.state == "slot" and note.inv then note = nil end
             -- an id typed in that the lists do not hold: what the game itself says of it
             if note and note.state ~= "outside" then
                 local text, tip
@@ -364,8 +632,8 @@ local function build()
                     text = "Вещь из ключей: они скрыты. Показать"
                     tip = items.keyWarning
                 elseif note.state == "slot" then
-                    text = "#" .. note.id .. " «" .. note.name .. "» - не для слота «" .. def.name .. "»"
-                    tip = "Предмет с таким номером есть, но в этот слот он не надевается."
+                    text = "#" .. note.id .. " «" .. note.name .. "» никуда не надевается"
+                    tip = "Предмет с таким номером есть, но это не снаряжение."
                 elseif note.state == "loading" then
                     text = "#" .. note.id .. ": загружаю с сервера..."
                     tip = "В списках аддона такой вещи нет, спрашиваю сервер. Строка обновится сама."
@@ -390,7 +658,7 @@ local function build()
                 local label = name
                 if beside and beside.id == id then label = (name or "?") .. "  |cff" .. t.c.dim .. "(" .. A.slotDef[pair].name .. ")|r" end
                 data[#data + 1] = {id = id, label = label, color = isHeld and t.c.dim or A.qualityHex(q), keyItem = keyItem,
-                    right = keyItem and ("М+ " .. tostring(ilvl or "?")) or (ilvl and tostring(ilvl) or ""),
+                    right = keyItem and ("М+ " .. tostring(ilvl or "?")) or (ilvl and tostring(ilvl) or ""), tier = items.tierOf(id),
                     chosen = e and e.id == id, wish = wished[id], wishHex = hex, held = isHeld or nil}
             end
             -- found by its number or wished: listed though not out yet, and marked so
@@ -406,7 +674,7 @@ local function build()
                         tip = "Ни одна вещь под эти фильтры не дает сразу все отмеченные характеристики. Снимите лишние отметки."}
                 end
             elseif not ids[1] and not held[1] and not note then
-                data[#data + 1] = {label = "Ничего не найдено", color = t.c.dim,
+                data[#data + 1] = {label = "Ничего не найдено для этого слота", color = t.c.dim,
                     tip = later > 0 and "Под эти фильтры есть только вещи, которых на вашем мире еще нет." or nil}
             end
             -- an empty list names what empties it and undoes that with one click
@@ -434,7 +702,7 @@ local function build()
         if not e then return data end
         data[#data + 1] = {special = "noench", label = "Без чар", color = t.c.dim, chosen = (e.ench or 0) == 0}
         local onlyMine = A.cdb.onlyMine
-        local text = (P.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local text = (P.text or ""):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
         local words = A.searchWords(text)
         -- four digits and more are also the enchant's or its spell's id; shorter ones are
         -- values ("46" finds +46, not the armor kit #46)
@@ -532,9 +800,144 @@ function A.tellGone(slot, gone)
     A.print("Снято: " .. (items.name(gone.id) or ("#" .. gone.id)) .. ". С двуручным оружием вторая рука занята"
         .. (A.class() == "WARRIOR" and " (в талантах набора нет «Хватки титана»)" or "") .. ".")
 end
-local function apply(row)
+-- A list item goes into a slot: the enchant and the gems of the one it takes the place of
+-- stay when they fit it.
+local function wear(slot, id)
+    local slotName = A.slotDef[slot].name
+    local old = S.plan and S.plan.gear[slot]
+    -- the item the slot holds already: nothing to do. A new entry would lose what a
+    -- link gave it and the list does not know (random suffix, unique id, level)
+    if not S.plan or (old and old.id == id) then return end
+    -- a unique item worn in the other slot of the pair changes places with this one's,
+    -- as in the game: a second one could not be worn
+    local pair = gear.PAIR[slot]
+    local beside = pair and S.plan.gear[pair]
+    if beside and beside.id == id and gear.clash(beside, {id = id, gems = {0, 0, 0, 0}}) then
+        A.edit(function(p) p.gear[slot], p.gear[pair] = p.gear[pair], p.gear[slot] end, "обмен: " .. slotName .. " и " .. A.slotDef[pair].name)
+        return
+    end
+    local new = {id = id, ench = 0, gems = {0, 0, 0, 0}, suffix = 0, unique = 0, lvl = 0}
+    if old then
+        -- keep what still fits: the enchant if the new item takes it, the gems in its sockets
+        if (old.ench or 0) > 0 then
+            local applies = D.apply[old.ench]
+            local _, _, _, classID, subID, inv = items.info(id)
+            if applies then
+                for _, a in ipairs(applies) do if fits(a, classID, subID, inv) then new.ench = old.ench break end end
+            end
+        end
+        -- the gems go into the new item's sockets, now or once it has loaded; gems still
+        -- waiting for the item before (picked while loading) keep that one's layout
+        local sock, gi = items.sockets(old), old.gemItems
+        for i = 1, 4 do new.gems[i] = old.gems[i] or 0 end
+        new.gemItems = gi and {gi[1], gi[2], gi[3], gi[4]} or nil
+        new.extra = old.extra
+        new.refit = old.refit or (sock and #sock.colors) or true
+        gear.refitGems(new)
+    end
+    items.request(id)
+    local gone
+    A.edit(function(p) gone = gear.put(p.gear, slot, new) end, slotName .. ": новый предмет")
+    A.tellGone(slot, gone)
+end
+
+-- Which slot of a pair: a small window at the row, a line for each slot with what it holds.
+local chooser
+local CHOOSER_W, CHOOSER_ROW = 270, 42
+local function buildChooser()
+    local c = ui.panel("ArimArmorySlotChooser", UIParent, true)
+    c:SetFrameStrata("FULLSCREEN_DIALOG"); c:SetFrameLevel(60)
+    c.bandHeight = 26
+    c:SetWidth(CHOOSER_W); c:SetHeight(52 + 2 * CHOOSER_ROW + 6)
+    c.title = ui.line(c, "text", CHOOSER_W - 20)
+    c.title:SetPoint("TOPLEFT", c, "TOPLEFT", 10, -8)
+    c.title:SetText("Куда надеть?")
+    c.name = ui.line(c, "small", CHOOSER_W - 20)
+    c.name:SetPoint("TOPLEFT", c, "TOPLEFT", 10, -31)
+    c.rows = {}
+    for i = 1, 2 do
+        local b = CreateFrame("Button", nil, c)
+        b:SetWidth(CHOOSER_W - 16); b:SetHeight(CHOOSER_ROW - 4)
+        b:SetPoint("TOPLEFT", c, "TOPLEFT", 8, -50 - (i - 1) * CHOOSER_ROW)
+        b:SetBackdrop({bgFile = A.white, edgeFile = A.white, edgeSize = 1})
+        b.over = ui.solid(b, "HIGHLIGHT"); b.over:SetAllPoints(b)
+        b.icon = b:CreateTexture(nil, "ARTWORK")
+        b.icon:SetWidth(30); b.icon:SetHeight(30)
+        b.icon:SetPoint("LEFT", b, "LEFT", 4, 0)
+        b.icon:SetTexCoord(.07, .93, .07, .93)
+        b.slot = ui.line(b, "text", CHOOSER_W - 66)
+        b.slot:SetPoint("TOPLEFT", b, "TOPLEFT", 42, -4)
+        b.now = ui.line(b, "small", CHOOSER_W - 66)
+        b.now:SetPoint("BOTTOMLEFT", b, "BOTTOMLEFT", 42, 4)
+        b:SetScript("OnClick", function(self)
+            local id, slot = c.id, self.key
+            PlaySound("igMainMenuOptionCheckBoxOn")
+            ui.closeDropdowns()
+            wear(slot, id)
+            A.flashSlot(slot)
+        end)
+        -- the item worn there now, whole
+        b:SetScript("OnEnter", function(self)
+            local e = S.plan and S.plan.gear[self.key]
+            if e then A.tipItem(self, e, nil, self.key) end
+        end)
+        b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        c.rows[i] = b
+    end
+    chooser = c
+end
+local function choose(owner, id, slots)
+    if not chooser then buildChooser() end
+    local t, c = A.theme, chooser
+    ui.closeDropdowns()
+    c.id = id
+    local name, q, ilvl = items.summary(id)
+    c.name:SetText((name or "?") .. (ilvl and ("  " .. ilvl) or ""))
+    c.name:SetTextColor(A.rgb(A.qualityHex(q)))
+    c.title:SetTextColor(A.rgb(t.c.accent))
+    for i, b in ipairs(c.rows) do
+        local slot = slots[i]
+        local def, e = A.slotDef[slot], S.plan.gear[slot]
+        b.key = slot
+        b:SetBackdropColor(0, 0, 0, t.flat and .9 or .5)
+        b:SetBackdropBorderColor(A.rgb(t.c.line))
+        ui.tint(b.over, t.c.accent, .18)
+        b.icon:SetTexture(e and items.icon(e.id) or def.emptyIcon or "Interface\\PaperDoll\\UI-Backpack-EmptySlot")
+        b.icon:SetDesaturated(not e)
+        b.slot:SetText(def.name)
+        b.slot:SetTextColor(A.rgb(t.c.ink))
+        if e then
+            local now, nowQ, nowLvl = items.summary(e.id)
+            b.now:SetText(e.id == id and "эта вещь уже здесь" or ((now or "?") .. (nowLvl and ("  " .. nowLvl) or "")))
+            b.now:SetTextColor(A.rgb(e.id == id and t.c.dim or A.qualityHex(nowQ)))
+        else
+            b.now:SetText("пусто")
+            b.now:SetTextColor(A.rgb(t.c.dim))
+        end
+    end
+    c:paint(t)
+    -- under the row, or over it when the screen ends there: the row itself stays in sight
+    c:ClearAllPoints()
+    local low = owner:GetBottom()
+    if low and low * owner:GetEffectiveScale() / UIParent:GetEffectiveScale() < c:GetHeight() + 12 then
+        c:SetPoint("BOTTOMLEFT", owner, "TOPLEFT", 28, 2)
+    else
+        c:SetPoint("TOPLEFT", owner, "BOTTOMLEFT", 28, -2)
+    end
+    ui.popup(c)
+end
+
+local function apply(row, owner)
     local slot = P.slot
     if row.act then row.act() return end
+    -- an item of the section «Вещи для других слотов»
+    if row.other then
+        local slots = slotsFor(row.id, row.other)
+        if slots[2] and owner then choose(owner, row.id, slots) return end
+        wear(slots[1], row.id)
+        A.flashSlot(slots[1])
+        return
+    end
     if P.mode == "item" then
         local slotName = A.slotDef[slot].name
         if row.special == "clear" then A.edit(function(p) p.gear[slot] = nil end, slotName .. ": снят предмет") return end
@@ -545,41 +948,7 @@ local function apply(row)
             return
         end
         if not row.id then return end
-        local old = current()
-        -- the item the slot holds already: nothing to do. A new entry would lose what a
-        -- link gave it and the list does not know (random suffix, unique id, level)
-        if old and old.id == row.id then return end
-        -- a unique item worn in the other slot of the pair changes places with this one's,
-        -- as in the game: a second one could not be worn
-        local pair = gear.PAIR[slot]
-        local beside = pair and S.plan.gear[pair]
-        if beside and beside.id == row.id and gear.clash(beside, {id = row.id, gems = {0, 0, 0, 0}}) then
-            A.edit(function(p) p.gear[slot], p.gear[pair] = p.gear[pair], p.gear[slot] end, "обмен: " .. slotName .. " и " .. A.slotDef[pair].name)
-            return
-        end
-        local new = {id = row.id, ench = 0, gems = {0, 0, 0, 0}, suffix = 0, unique = 0, lvl = 0}
-        if old then
-            -- keep what still fits: the enchant if the new item takes it, the gems in its sockets
-            if (old.ench or 0) > 0 then
-                local applies = D.apply[old.ench]
-                local _, _, _, classID, subID, inv = items.info(row.id)
-                if applies then
-                    for _, a in ipairs(applies) do if fits(a, classID, subID, inv) then new.ench = old.ench break end end
-                end
-            end
-            -- the gems go into the new item's sockets, now or once it has loaded; gems still
-            -- waiting for the item before (picked while loading) keep that one's layout
-            local sock, gi = items.sockets(old), old.gemItems
-            for i = 1, 4 do new.gems[i] = old.gems[i] or 0 end
-            new.gemItems = gi and {gi[1], gi[2], gi[3], gi[4]} or nil
-            new.extra = old.extra
-            new.refit = old.refit or (sock and #sock.colors) or true
-            gear.refitGems(new)
-        end
-        items.request(row.id)
-        local gone
-        A.edit(function(p) gone = gear.put(p.gear, slot, new) end, slotName .. ": новый предмет")
-        A.tellGone(slot, gone)
+        wear(slot, row.id)
     elseif P.mode == "ench" then
         local id = row.special == "noench" and 0 or (row.ench and row.ench.id)
         if not id then return end
@@ -643,6 +1012,11 @@ local function rowTip(self)
         items.request(r.id)
         items.addSourceLine(GameTooltip, r.id)
         -- a wish: ArimLoot names it in every item tooltip itself
+        if r.other then
+            local slots = slotsFor(r.id, r.other)
+            GameTooltip:AddLine(slots[2] and ("Щелчок - выбрать слот: " .. A.slotDef[slots[1]].name .. " или " .. A.slotDef[slots[2]].name)
+                or ("Щелчок - надеть в слот «" .. A.slotDef[slots[1]].name .. "»"), 1, .82, .2, true)
+        end
     elseif r.gem then
         GameTooltip:SetHyperlink("item:" .. r.gem.id)
         items.request(r.gem.id)
@@ -676,23 +1050,78 @@ local function rowTip(self)
     end
     GameTooltip:Show()
     -- Shift compares the item with the worn ones, but not the very item worn in the slot
-    local worn = S.equipped and S.equipped[P.slot]
+    local worn = S.equipped and S.equipped[r.other or P.slot]
     A.tipCompare(self, not r.id or (worn ~= nil and worn.id == r.id))
 end
 
-local function paintRows()
+-- The caption of the other slots' gear: a gold plate over its row, a little higher than it
+-- (the row above is empty), so nobody takes what follows for this slot's items.
+local function buildBanner(wheel)
+    local b = CreateFrame("Button", nil, list)
+    b:SetFrameLevel(list:GetFrameLevel() + 6)
+    b.bg = ui.solid(b, "BACKGROUND"); b.bg:SetAllPoints(b)
+    b.top = ui.solid(b, "BORDER"); b.top:SetHeight(1)
+    b.top:SetPoint("TOPLEFT", b, "TOPLEFT", 0, 0); b.top:SetPoint("TOPRIGHT", b, "TOPRIGHT", 0, 0)
+    b.low = ui.solid(b, "BORDER"); b.low:SetHeight(1)
+    b.low:SetPoint("BOTTOMLEFT", b, "BOTTOMLEFT", 0, 0); b.low:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", 0, 0)
+    b.icon = ui.icon(b, "equip", 18, "ARTWORK")
+    b.icon:SetPoint("LEFT", b, "LEFT", 6, 0)
+    b.label = ui.text(b, "title")
+    b.label:SetPoint("LEFT", b, "LEFT", 30, 0)
+    b.count = ui.text(b, "text")
+    b.count:SetPoint("RIGHT", b, "RIGHT", -8, 0)
+    b.count:SetJustifyH("RIGHT")
+    b:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(self.label:GetText() or "")
+        GameTooltip:AddLine(self.tip or "", .82, .86, .89, true)
+        GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    b:EnableMouseWheel(true)
+    b:SetScript("OnMouseWheel", wheel)
+    b:Hide()
+    list.banner = b
+end
+local function paintBanner(r, row)
+    local b = list.banner
+    b:ClearAllPoints()
+    b:SetPoint("TOPLEFT", r, "TOPLEFT", 0, 4)
+    b:SetPoint("BOTTOMRIGHT", r, "BOTTOMRIGHT", 0, 0)
+    -- the same gold in both styles: from the light top to the dark bottom
+    b.bg:SetGradientAlpha("VERTICAL", .80, .50, .06, 1, 1, .84, .30, 1)
+    ui.tint(b.top, "fff3b0", 1); ui.tint(b.low, "6b4300", 1)
+    ui.tint(b.icon, "2a1700", 1)
+    b.label:SetText(row.label); b.count:SetText(row.right)
+    for _, text in ipairs({b.label, b.count}) do
+        text:SetTextColor(A.rgb("2a1700"))
+        text:SetShadowColor(1, .95, .7, .55)
+    end
+    b.tip = row.tip
+    b:Show()
+end
+
+paintRows = function()
     local t = A.theme
-    local data = P.data or {}
     local rows, rh = P.rows or ROWS, P.rowH or ROW_H
     local gemMode = P.mode == "gem"
-    P.offset = max(0, min(P.offset or 0, #data - rows))
+    P.offset = max(0, min(P.offset or 0, rowCount() - rows))
+    settleTail()
+    local total = rowCount()
+    P.offset = max(0, min(P.offset, total - rows))
+    list.banner:Hide()
     for i, r in ipairs(list.rows) do
-        local row = i <= rows and data[i + P.offset] or nil
+        local row = i <= rows and rowAt(i + P.offset) or nil
         r.row = row
+        if row and row.banner then paintBanner(r, row) end
         if not row then r:Hide() else
             r:Show()
             r.icon:SetTexture(row.icon or (row.id and items.icon(row.id)) or nil)
             ui.show(r.icon, row.icon or row.id)
+            -- an empty row and the one under the banner take no mouse
+            r:EnableMouse(not row.blank and not row.banner)
+            ui.show(r.head, row.group ~= nil)
+            if row.group then ui.tint(r.head, t.c.gold, .13) end
             local pad = (row.icon or row.id) and (gemMode and 22 or 28) or 6
             r.label:ClearAllPoints()
             r.label:SetPoint("LEFT", r, "LEFT", pad, 0)
@@ -712,8 +1141,8 @@ local function paintRows()
             else
                 -- items: the level, then the wishlist star at the end of the row
                 local itemRow = P.mode == "item" and row.id ~= nil
-                r.right:SetPoint("RIGHT", r, "RIGHT", itemRow and -18 or -2, 0)
-                local rightW = (row.right and row.right ~= "") and (P.mode == "item" and (row.keyItem and 65 or 36) or 150) or 0
+                r.right:SetPoint("RIGHT", r, "RIGHT", itemRow and -18 or row.group and -5 or -2, 0)
+                local rightW = (row.right and row.right ~= "") and (P.mode == "item" and (row.tier and 72 or row.keyItem and 65 or 36) or 150) or 0
                 r.right:SetWidth(rightW)
                 r.label:SetWidth(PW - 40 - rightW - pad - (itemRow and 16 or 0))
                 if itemRow then
@@ -739,16 +1168,16 @@ local function paintRows()
             ui.show(r.wishBg, not gemMode and P.mode == "item" and row.wish ~= nil)
             ui.show(r.star, (gemMode and row.gem ~= nil) or (not gemMode and P.mode == "item" and row.id ~= nil))
             if gemMode then r.star.glyph:SetAlpha(1) end
-            r.label:SetText(row.short or row.label or "")
+            r.label:SetText(row.banner and "" or row.short or row.label or "")
             r.label:SetTextColor(A.rgb(row.color or t.c.ink))
-            r.right:SetText(row.right or "")
+            r.right:SetText(row.banner and "" or (row.tier and ("|cff" .. t.c.gold .. row.tier.label .. "|r " .. (row.right or "")) or row.right) or "")
             r.right:SetTextColor(A.rgb(t.c.dim))
             ui.show(r.sel, row.chosen)
             ui.tint(r.sel, t.c.accent, .16)
         end
     end
     list.bar:SetHeight(rows * rh)
-    list.bar:Update(P.offset, rows, #data)
+    list.bar:Update(P.offset, rows, total)
     if P.total then
         local text = "Найдено: " .. A.num(P.total)
         -- what is held back as not out yet on this realm: a click lists it (items)
@@ -758,14 +1187,84 @@ local function paintRows()
         end
         -- items whose data is still on the way (the stat filter, a set not read yet)
         if (P.waiting or 0) > 0 then notes[#notes + 1] = "загрузка: " .. A.num(P.waiting) end
-        -- other classes' set pieces left out (the tick «Чужие сеты» shows them)
-        if (P.others or 0) > 0 then notes[#notes + 1] = "чужие сеты: " .. A.num(P.others) end
         if notes[1] then text = text .. "  (" .. table.concat(notes, "; ") .. ")" end
         countText:SetText(text)
     else
         countText:SetText("")
     end
     f.count:SetWidth(max(1, countText:GetStringWidth() or 1))
+    -- the way down to the other slots' gear and back up, as short as the count leaves room for
+    local j = f.jump
+    ui.show(j, P.tailOn and tail ~= nil)
+    if P.tailOn and tail then
+        local down = P.offset < min(#P.data + 1, total - rows)
+        j.down = down
+        local room = PW - 24 - (countText:GetStringWidth() or 0) - 12
+        local n = tail.busy and "..." or A.num(tail.n)
+        for _, s in ipairs(down and {"Другие слоты: " .. n, "Другие слоты", "Ниже"} or {"К началу списка", "К началу", "Выше"}) do
+            j.text:SetText(s)
+            if (j.text:GetStringWidth() or 0) <= room then break end
+        end
+        j.text:SetTextColor(A.rgb(j.over and t.c.ink or t.c.accent))
+        j:SetWidth(max(1, j.text:GetStringWidth() or 1))
+    end
+end
+
+-- The tier row: whole tiers the realm gives, the best ones first to get a place; the rest are
+-- in the list of «Еще».
+local TIER_CHIPS, TIER_MORE_W = 7, 52
+local function paintTiers()
+    local t = A.theme
+    local pick = tierPick() or {}
+    local steps, by, order = items.tierSteps(), {}, {}
+    for _, s in ipairs(steps) do
+        if s.out then
+            local g = by[s.tier]
+            if not g then g = {best = 0}; by[s.tier] = g; order[#order + 1] = g end
+            g[#g + 1] = s
+            g.best = max(g.best, s.level)
+        end
+    end
+    table.sort(order, function(a, b)
+        if a.best ~= b.best then return a.best > b.best end
+        return a[1].level > b[1].level
+    end)
+    local chip, n = {}, 0
+    for _, g in ipairs(order) do
+        if n + #g > TIER_CHIPS then break end
+        n = n + #g
+        for _, s in ipairs(g) do chip[s.key] = true end
+    end
+    local w = n > 0 and min(46, floor((PW - 24 - TIER_MORE_W - n * 4) / n)) or 0
+    local i, any, rest = 0, next(pick) ~= nil, {}
+    for _, s in ipairs(steps) do
+        if chip[s.key] then
+            i = i + 1
+            local b = filters["tier" .. i]
+            b.key = s.key
+            b:SetWidth(w)
+            b:SetLabel(s.label)
+            -- with nothing ticked they all look the same: the pale ones would seem switched off
+            b.choice = any
+            b.primary = pick[s.key] == true
+            b:repaint()
+            b.tipTitle = s.label .. " - уровень " .. s.level
+            b:Show()
+        else rest[#rest + 1] = s end
+    end
+    for k = i + 1, TIER_CHIPS do filters["tier" .. k]:Hide() end
+    local more = filters.tierMore
+    more:ClearAllPoints()
+    if i > 0 then more:SetPoint("LEFT", filters["tier" .. i], "RIGHT", 4, 0) else more:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -122) end
+    -- up to the right edge of the filters above
+    more:SetWidth(i > 0 and PW - 24 - i * (w + 4) or 90)
+    more:SetLabel(i > 0 and "Еще" or "Тиры")
+    local names = {}
+    for _, s in ipairs(rest) do if pick[s.key] then names[#names + 1] = s.label end end
+    more.rest = rest
+    more:SetTone(names[1] and t.c.good or nil)
+    more.tipBody = "Остальные тиры, в том числе еще не вышедшие." .. (names[1] and ("\nОтмечено: " .. table.concat(names, ", ") .. ".") or "")
+    ui.show(more, rest[1] ~= nil)
 end
 
 -- the stat ticks: dimmed when no shown gem gives the stat (a ticked one stays usable)
@@ -783,6 +1282,7 @@ function A.fillPicker(keep)
     if not f or not f:IsShown() then return end
     P.total, P.later, P.waiting, P.others = nil, nil, nil, nil
     P.data = build()
+    if P.mode == "item" then paintTiers() end
     if not keep then P.offset = 0 end
     paintRows()
     if P.mode == "gem" then paintTicks() end
@@ -798,17 +1298,6 @@ local function titleText()
 end
 
 local ARMOR_SLOT = {[1] = true, [3] = true, [5] = true, [6] = true, [7] = true, [8] = true, [9] = true, [10] = true}
-local ARMOR_NAMES = {{1, "Ткань"}, {2, "Кожа"}, {3, "Кольчуга"}, {4, "Латы"}}
-
--- the armor types ticked in the picker (the class's own type at first)
-function A.armorChoice()
-    local c = A.cdb.armor
-    if type(c) ~= "table" or not next(c) then
-        c = {[items.ARMOR[A.class()] or 4] = true}
-        A.cdb.armor = c
-    end
-    return c
-end
 
 local DIFFS = {{0, "Любая"}, {1, "10 об."}, {2, "25 об."}, {3, "10 гер."}, {4, "25 гер."}}
 
@@ -918,11 +1407,15 @@ local function showFilters()
         local def = A.slotDef[P.slot]
         local armorSlot = false
         for _, inv in ipairs(def.inv) do if ARMOR_SLOT[inv] then armorSlot = true end end
-        local choice = A.armorChoice()
+        local choice, own, any = armorTicks(), items.ARMOR[A.class()] or 4, A.cdb.anyClass
         for i, a in ipairs(ARMOR_NAMES) do
             local c = filters["armor" .. i]
+            local can = any or a[1] <= own
             ui.show(c, armorSlot)
-            c:Set(choice[a[1]] and true or false)
+            c:SetOn(can)
+            c:Set(can and (any and choice or A.armorChoice())[a[1]] or false)
+            c.tipTitle = not can and a[2] or nil
+            c.tipBody = not can and "Ваш класс это не наденет. Чтобы увидеть и такие вещи, снимите отметку «Мой класс»." or nil
         end
         filters.inst:Show(); filters.inst:Set(P.inst or "all")
         filters.boss:Show(); filters.boss:Set(P.enc or "all")
@@ -930,10 +1423,14 @@ local function showFilters()
         filters.diff:Show(); filters.diff:Set(P.diff or 0)
         local src = P.inst and P.inst ~= "none" and items.instances[P.inst]
         filters.diff:SetOn(P.inst ~= "none" and not (src and not src.raid))
-        if not armorSlot then
-            filters.noArmor:Show()
-        end
-        filters.otherSets:Show(); filters.otherSets:Set(A.cdb.otherSets and true or false)
+        -- beside the armor types there is room for two words only
+        local mine = filters.myClass
+        mine.label:SetText(armorSlot and "Мой класс" or "Только то, что может надеть ваш класс")
+        mine:Fit()
+        mine:ClearAllPoints()
+        if armorSlot then mine:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -70) else mine:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -70) end
+        mine:Set(not any); mine:Show()
+        paintTiers()
     elseif P.mode == "ench" then
         filters.mine:Show(); filters.mine:Set(A.cdb.onlyMine and true or false)
     else
@@ -944,7 +1441,8 @@ local function showFilters()
 end
 
 ---------------------------------------------------------------- back to the defaults
--- does the armor filter apply here, and is it other than the class's own type alone
+-- does the armor filter apply here, and is it other than at first (the class's own type
+-- alone; every type for the gear of every class)
 local function armorSlot()
     local def = A.slotDef[P.slot]
     for _, inv in ipairs(def and def.inv or {}) do if ARMOR_SLOT[inv] then return true end end
@@ -952,6 +1450,7 @@ local function armorSlot()
 end
 local function armorChanged()
     local c, own = A.armorChoice(), items.ARMOR[A.class()] or 4
+    if A.cdb.anyClass then return c ~= nil end
     for k, v in pairs(c) do if v and k ~= own then return true end end
     return not c[own]
 end
@@ -960,7 +1459,7 @@ end
 -- narrows this list counts: the armor types in an armor slot, the source for items.
 filterState = function()
     local out = {}
-    local text = (P.text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local text = (P.text or ""):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
     if text ~= "" then out[#out + 1] = "поиск «" .. text .. "»" end
     if P.mode == "item" then
         local pick = itemPick()
@@ -978,7 +1477,9 @@ filterState = function()
         if P.diff then
             for _, d in ipairs(DIFFS) do if d[1] == P.diff then out[#out + 1] = "сложность: " .. d[2] end end
         end
-        if A.cdb.otherSets then out[#out + 1] = "чужие сеты показаны" end
+        local tiers = tierPick()
+        if tiers then out[#out + 1] = "тиры: " .. tierNames(tiers) end
+        if A.cdb.anyClass then out[#out + 1] = "вещи любого класса" end
         if P.showHeld then out[#out + 1] = "еще не вышедшие показаны" end
     elseif P.mode == "ench" then
         if A.cdb.onlyMine then out[#out + 1] = "скрыты чары чужих профессий" end
@@ -993,8 +1494,7 @@ filterState = function()
 end
 
 -- The search and every filter of the list shown back to the defaults: items - no stats,
--- the class's own armor type (armor slots), any source, boss and difficulty, other
--- classes' sets hidden; enchants - every profession; gems - those that fit the socket.
+-- the class's gear and its own armor type, any source, boss, difficulty and tier; enchants - every profession; gems - those that fit the socket.
 resetFilters = function()
     if P.timer then A.cancel(P.timer); P.timer = nil end
     P.text = ""
@@ -1003,8 +1503,9 @@ resetFilters = function()
     if P.mode == "item" then
         itemStatStore().itemStats = nil
         if armorSlot() then A.cdb.armor = nil end
+        A.cdb.anyClass, A.cdb.armorAny = nil, nil
         P.inst, P.enc, P.diff, P.showHeld = nil, nil, nil, nil
-        A.cdb.otherSets = nil
+        P.tiers, P.tiersHere, P.tiersOff = nil, nil, nil
     elseif P.mode == "ench" then
         A.cdb.onlyMine = nil
     elseif P.mode == "gem" then
@@ -1029,7 +1530,7 @@ end
 -- The frame's shape for a mode: the gem chooser is narrower, its rows lower and more.
 local function layout(mode)
     local gem = mode == "gem"
-    P.rows, P.rowH = gem and GEM_ROWS or ROWS, gem and GEM_ROW_H or ROW_H
+    P.rows, P.rowH = gem and GEM_ROWS or mode == "item" and ITEM_ROWS or ROWS, gem and GEM_ROW_H or ROW_H
     -- enchants are found by their stats too, items by their id
     search.hint:SetText(mode == "item" and "Название или ID" or "Название или стат")
     -- items: the stat filter's button beside the search
@@ -1042,7 +1543,7 @@ local function layout(mode)
     -- the reset button sits right of the search in every mode
     search:SetWidth((gem and (w - 28 - GEM_FILTER_W) or mode == "item" and (w - 28 - ITEM_STAT_W) or (w - 24)) - RESET_W)
     list:ClearAllPoints()
-    list:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -(gem and GEM_TOP or LIST_TOP))
+    list:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -(gem and GEM_TOP or mode == "item" and ITEM_TOP or LIST_TOP))
     list:SetWidth(w - 16); list:SetHeight(P.rows * P.rowH)
     local iconSize = gem and 16 or 20
     for i, r in ipairs(list.rows) do
@@ -1109,34 +1610,40 @@ local function create()
     ui.tip(resetBtn, "Сбросить фильтры", "")
 
     filters = {}
+    -- (until 1.9.2 a tick «Чужие сеты»: the one of the class took its place)
+    A.cdb.otherSets = nil
     filters.keys = ui.check(f, "Ключи М+", function(v) A.setOpt("showKeys", v) end)
     filters.keys:SetPoint("TOPRIGHT", f, "TOPRIGHT", -37, -9)
     filters.keys:SetWidth(99)
     ui.tip(filters.keys, "Вещи из ключей", items.keyWarning)
     -- the armor types side by side, close together: the row keeps room on the right
-    -- for the tick of other classes' sets
+    -- for the tick of the class
     for i, a in ipairs(ARMOR_NAMES) do
         local c = ui.check(f, a[2], function(v)
-            local choice = A.armorChoice()
+            -- at least one of them stays
+            local choice = {}
+            for k in pairs(A.armorChoice() or armorTicks()) do choice[k] = true end
             choice[a[1]] = v or nil
             if not next(choice) then choice[a[1]] = true; filters["armor" .. i]:Set(true) end
+            A.cdb[A.cdb.anyClass and "armorAny" or "armor"] = choice
             A.fillPicker()
         end)
+        ui.tip(c, nil, nil)
         if i == 1 then c:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -70)
         else c:SetPoint("LEFT", filters["armor" .. (i - 1)], "RIGHT", 8, 0) end
         c:Fit()
         filters["armor" .. i] = c
     end
-    filters.noArmor = ui.text(f, "small")
-    filters.noArmor:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -72)
-    filters.noArmor:SetText("Только то, что может надеть ваш класс")
-    -- pieces of tier and PvP sets of other classes: hidden unless ticked (per character)
-    filters.otherSets = ui.check(f, "Чужие сеты", function(v) A.cdb.otherSets = v or nil; A.fillPicker() end)
-    filters.otherSets:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -70); filters.otherSets:Fit()
-    ui.tip(filters.otherSets, "Комплекты других классов",
-        "Вещи тир- и PvP-комплектов, где написано «Классы:» без вашего класса: надеть их нельзя, поэтому они скрыты. "
-        .. "Отметка показывает их. Комплекты для любого класса (ремесленные, кольца), вещи из списка желаний "
-        .. "и надетые видны всегда. Классы берутся из данных вещи с сервера: пока они не пришли, вещь видна.")
+    -- on at first (per character); off: the gear of every class, and it can be put on
+    filters.myClass = ui.check(f, "Мой класс", function(v)
+        A.cdb.anyClass = not v or nil
+        showFilters()
+        A.fillPicker()
+    end)
+    ui.tip(filters.myClass, "Только то, что может надеть ваш класс",
+        "Снимите отметку, и в списках будет любое снаряжение: чужая броня и оружие, щиты, реликвии, комплекты других классов. "
+        .. "Его можно надеть в набор и посмотреть, что получится.\n"
+        .. "Вещи из списка желаний и уже надетые видны всегда. Классы части вещей приходят с сервера: пока их нет, вещь видна.")
     filters.inst = ui.listPicker(f, 150, instanceOptions, function(key)
         P.inst = key ~= "all" and key or nil
         P.enc = nil
@@ -1156,6 +1663,38 @@ local function create()
     filters.diff = ui.dropdown(f, 78, DIFFS, function(v) P.diff = v ~= 0 and v or nil; A.fillPicker() end)
     filters.diff:SetPoint("LEFT", filters.boss, "RIGHT", 4, 0)
     ui.tip(filters.diff, "Сложность", "Только добыча с этой сложности рейда.")
+    -- the tiers: a button for each step, any number of them ticked
+    for i = 1, TIER_CHIPS do
+        local b = ui.button(f, "", function(self) toggleTier(self.key); A.fillPicker() end)
+        b:SetHeight(20)
+        b.label:SetFontObject(A.fonts.small)
+        if i == 1 then b:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -122) else b:SetPoint("LEFT", filters["tier" .. (i - 1)], "RIGHT", 4, 0) end
+        ui.tip(b, "", "Только вещи этого тира. Можно отметить несколько, повторный щелчок снимает отметку. "
+            .. "Отметки остаются при переходе к другому слоту. Поиск понимает то же самое: «т4.3», «т10».")
+        filters["tier" .. i] = b
+    end
+    filters.tierMore = ui.button(f, "Еще", function(self)
+        local pick, menu, state = tierPick() or {}, {}, nil
+        if next(pick) then menu[1] = {key = "clear", label = "Снять все отметки"} end
+        for pass = 1, 2 do
+            for _, s in ipairs(self.rest or {}) do
+                if (s.out and 1 or 2) == pass then
+                    if state ~= pass then
+                        state = pass
+                        menu[#menu + 1] = {header = true, label = pass == 1 and "Вышли на вашем мире" or "Еще не вышли"}
+                    end
+                    menu[#menu + 1] = {key = s.key, label = s.label, right = tostring(s.level), checked = pick[s.key] == true}
+                end
+            end
+        end
+        ui.menu(self, menu, function(key)
+            if key == "clear" then setTiers(nil) else toggleTier(key) end
+            A.fillPicker()
+        end, 170)
+    end)
+    filters.tierMore:SetHeight(20)
+    filters.tierMore.label:SetFontObject(A.fonts.small)
+    ui.tip(filters.tierMore, "Другие тиры", "")
     -- the items' stat filter: a button beside the search, the ticks in a popup under it
     filters.stats = ui.dropdown(f, ITEM_STAT_W, {}, function() end)
     filters.stats:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -42)
@@ -1209,7 +1748,7 @@ local function create()
     list:EnableMouseWheel(true)
     list.rows = {}
     local function wheel(_, delta)
-        local n = max(0, min(#(P.data or {}) - (P.rows or ROWS), (P.offset or 0) - delta * 3))
+        local n = max(0, min(rowCount() - (P.rows or ROWS), (P.offset or 0) - delta * 3))
         if n ~= P.offset then P.offset = n; paintRows() end
     end
     list:SetScript("OnMouseWheel", wheel)
@@ -1221,6 +1760,8 @@ local function create()
         r.sel = ui.solid(r, "BACKGROUND"); r.sel:SetAllPoints(r)
         -- a wished item: a light tint of the row in the wish colour
         r.wishBg = ui.solid(r, "BORDER"); r.wishBg:SetAllPoints(r); r.wishBg:Hide()
+        -- the caption of a slot among the other slots' gear
+        r.head = ui.solid(r, "BORDER"); r.head:SetAllPoints(r); r.head:Hide()
         r.hl = r:CreateTexture(nil, "HIGHLIGHT"); r.hl:SetAllPoints(r); r.hl:SetTexture(A.white); r.hl:SetVertexColor(1, 1, 1, .08)
         r.icon = r:CreateTexture(nil, "ARTWORK")
         r.icon:SetWidth(20); r.icon:SetHeight(20)
@@ -1263,7 +1804,7 @@ local function create()
                 return
             end
             PlaySound("igMainMenuOptionCheckBoxOn")
-            apply(self.row)
+            apply(self.row, self)
         end)
         r:SetScript("OnEnter", rowTip)
         r:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1271,6 +1812,7 @@ local function create()
         r:SetScript("OnMouseWheel", wheel)
         list.rows[i] = r
     end
+    buildBanner(wheel)
     -- the bar in the 8 px right of the rows (they end 8 px short of the list), its strip
     -- 6 px out over the frame's margin: the stars at the rows' ends stay clear
     list.bar = ui.scrollbar(list, {onScroll = function(n) P.offset = n; paintRows() end, onWheel = function(d) wheel(nil, d) end})
@@ -1299,30 +1841,51 @@ local function create()
         GameTooltip:SetOwner(self, "ANCHOR_TOPLEFT")
         GameTooltip:SetText("Что вышло на вашем мире")
         for _, line in ipairs(items.releaseSummary()) do GameTooltip:AddLine(line, .82, .86, .89, true) end
+        if (P.others or 0) > 0 then
+            GameTooltip:AddLine("Комплекты других классов скрыты: " .. A.num(P.others) .. ". Их показывает снятая отметка «"
+                .. (armorSlot() and "Мой класс" or "Только то, что может надеть ваш класс") .. "».", .82, .86, .89, true)
+        end
         if P.showHeld or (P.later or 0) > 0 then
             GameTooltip:AddLine(P.showHeld and "Щелчок - снова скрыть то, что не вышло." or "Щелчок - показать в конце списка то, что еще не вышло.", .6, .6, .6, true)
         end
         GameTooltip:Show()
     end)
     f.count:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    local hint = ui.text(f, "small")
-    hint:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 12)
-    hint:SetJustifyH("RIGHT")
-    hint:SetText("")
-    f.hint = hint
+    -- down to the gear of the other slots, and back to the top
+    local jump = CreateFrame("Button", nil, f)
+    jump:SetHeight(16); jump:SetWidth(1)
+    jump:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 9)
+    jump.text = ui.text(jump, "small")
+    jump.text:SetPoint("RIGHT", jump, "RIGHT", 0, 0)
+    jump.text:SetJustifyH("RIGHT")
+    jump:SetScript("OnClick", function(self)
+        PlaySound("igMainMenuOptionCheckBoxOn")
+        -- the banner first in the list
+        P.offset = self.down and #P.data + 1 or 0
+        paintRows()
+    end)
+    jump:SetScript("OnEnter", function(self) self.over = true; self.text:SetTextColor(A.rgb(A.theme.c.ink)) end)
+    jump:SetScript("OnLeave", function(self) self.over = nil; self.text:SetTextColor(A.rgb(A.theme.c.accent)) end)
+    ui.tip(jump, "Вещи для других слотов", "Они идут в конце списка, после вещей для этого слота.")
+    jump:Hide()
+    f.jump = jump
     A.listen("THEME_CHANGED", function(t)
-        countText:SetTextColor(A.rgb(t.c.dim)); hint:SetTextColor(A.rgb(t.c.dim))
+        countText:SetTextColor(A.rgb(t.c.dim))
         if f:IsShown() then A.fillPicker(true) end
     end)
     f:SetScript("OnHide", function()
-        P.mode = nil
+        P.mode, P.tailOn, P.statAsked, P.wishes = nil, nil, nil, nil
+        stopTail()
         ui.closeDropdowns()
         local w = A.window
         if w and w.slid then w.slid = nil; A.restorePos(w, "main", 0, 320) end
     end)
     -- items: the list waits for data only while the stat filter loads their stats
     A.listen("ITEMS_LOADED", function()
-        if f:IsShown() and (P.mode ~= "item" or (P.waiting or 0) > 0) then A.fillPicker(true) end
+        if not f:IsShown() then return end
+        if P.statAsked then statsCame() end
+        if P.mode ~= "item" or (P.waiting or 0) > 0 then A.fillPicker(true)
+        elseif P.tailWait then paintRows() end
     end)
     -- a kind of gems hidden or shown in the settings
     A.listen("GEM_LOCK_CHANGED", function() if f:IsShown() and P.mode == "gem" then A.fillPicker(true) end end)
@@ -1364,6 +1927,7 @@ function A.openPicker(mode, slot, socket)
     P.mode, P.slot, P.socket = mode, slot, socket or 1
     if not same and mode == "item" and (slot == 13 or slot == 14) then P.itemStats = nil end
     if not same then
+        P.tierSlot, P.statAsked = nil, nil
         P.text, P.showHeld = "", nil
         search:SetText("")
         P.offset = 0
@@ -1375,7 +1939,7 @@ function A.openPicker(mode, slot, socket)
     place()
     f:paint(A.theme)
     f:Show()
-    countText:SetTextColor(A.rgb(A.theme.c.dim)); f.hint:SetTextColor(A.rgb(A.theme.c.dim))
+    countText:SetTextColor(A.rgb(A.theme.c.dim))
     A.fillPicker(same)
 end
 

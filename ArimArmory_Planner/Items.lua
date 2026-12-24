@@ -46,6 +46,12 @@ for _, s in ipairs(A.SLOTS) do
     local id, tex = GetInventorySlotInfo(s.key)
     s.emptyIcon = tex
 end
+-- the slot an item goes to by its inventory type (the first of a pair; a one-handed weapon:
+-- the main hand). nil: it is worn nowhere (bags, ammunition)
+local HOME = {[1] = 1, [2] = 2, [3] = 3, [4] = 4, [5] = 5, [20] = 5, [6] = 6, [7] = 7, [8] = 8, [9] = 9, [10] = 10, [11] = 11,
+    [12] = 13, [13] = 16, [17] = 16, [21] = 16, [14] = 17, [22] = 17, [23] = 17, [15] = 18, [25] = 18, [26] = 18, [28] = 18,
+    [16] = 15, [19] = 19}
+function items.homeSlot(inv) return HOME[inv] end
 -- slots that count for item level and GearScore
 A.GEAR_SLOTS = {1, 2, 3, 15, 5, 9, 10, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18}
 
@@ -83,8 +89,15 @@ items.ARMOR = ARMOR
 
 -- may the player's class put this item into that slot?
 -- armor: {[subclass] = true} to choose the armor types; nil = the class's own type
-function items.usable(classID, subID, invType, slot, class, armor)
+-- any: whatever the class (armor nil: every type); a two-hander in the off hand still
+-- takes the warrior's talent
+function items.usable(classID, subID, invType, slot, class, armor, any)
     class = class or A.class()
+    if any then
+        if classID == 4 and ARMOR_SLOT[invType] then return armor == nil or armor[subID] == true end
+        if classID == 2 and invType == 17 and slot == 17 then return class == "WARRIOR" and A.gear.twoInOne(subID) end
+        return true
+    end
     if classID == 4 then
         if ARMOR_SLOT[invType] then
             if armor then return armor[subID] == true end
@@ -445,7 +458,7 @@ function items.equipLine(text)
     local pre = rawget(_G, "ITEM_SPELL_TRIGGER_ONEQUIP") or "Если на персонаже:"
     text = A.plain(text or "")
     if text:sub(1, #pre) ~= pre or not A.parseStats then return nil end
-    local low = A.lower((text:sub(#pre + 1):gsub("^%s+", "")))
+    local low = A.lower((text:sub(#pre + 1):gsub("^[ \t\r\n]+", "")))
     local first = low:match("^([^%.\n]*)") or low
     for _, w in ipairs(EQUIP_NOT) do
         if first:find(w, 1, true) then return nil end
@@ -509,7 +522,7 @@ function items.sockets(e)
                 if one then solo[k] = true end
             end
             -- some clients colour the socket lines with codes: compare the bare words
-            text = A.plain(text):gsub("^%s+", ""):gsub("%s+$", "")
+            text = A.plain(text):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
             local color = names[A.lower(text)]
             if color then
                 colors[#colors + 1] = color
@@ -785,7 +798,7 @@ local function versionOf(itemID, preview)
     for i = 2, tip:NumLines() do
         local fs = _G["ArimArmoryScanTipTextLeft" .. i]
         local text = fs and fs:GetText()
-        local e = text and byText[(A.plain(text):gsub("^%s+", ""):gsub("%s+$", ""))]
+        local e = text and byText[(A.plain(text):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", ""))]
         if e then realmVersion[itemID] = e; return e end
     end
     if not items.loaded(itemID) then items.request(itemID) end
@@ -1029,7 +1042,7 @@ local CLASS_WORDS = {
 }
 local classByName, classesPrefix
 local itemClasses = {}               -- [id] = what readClasses found
-local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
+local function trim(s) return (s:gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")) end
 local function classWords()
     if classByName then return classByName end
     classByName = {}
@@ -1071,6 +1084,64 @@ local function readClasses(id)
     end
     return ""
 end
+---------------------------------------------------------------- the tier sets
+-- D.tiers (generated from the client's tables): players say "Т4.3" for the third step of the
+-- fourth tier, but neither the item's name nor its level says so (T5.1 and T10.3 are both 277).
+local tierIndex                      -- {order = {step, ...}, step = {[key] = step}, item = {[id] = step}, class = {[id] = "PALADIN"}}
+local function tierData()
+    if tierIndex then return tierIndex end
+    local t = {order = {}, step = {}, item = {}, class = {}}
+    for i, s in ipairs(D.tiers or {}) do
+        local step = {key = s.key, tier = s.key:match("^%d+"), label = "Т" .. s.key, level = s.level, from = s.from or {}, n = i}
+        t.order[i], t.step[s.key] = step, step
+        for class in pairs(ARMOR) do
+            for a, b in (s[class] or ""):gmatch("(%d+)%-?(%d*)") do
+                a = tonumber(a)
+                step.first = step.first or a
+                for id = a, tonumber(b) or a do t.item[id], t.class[id] = step, class end
+            end
+        end
+    end
+    tierIndex = t
+    return t
+end
+-- the step an item belongs to ({key = "4.3", label = "Т4.3", level = 271, ...}) and its class
+function items.tierOf(id)
+    local t = tierData()
+    return t.item[id], t.class[id]
+end
+-- The steps a search names, {[key] = true}, and the rest of its words: "т4.3", "Т4,3", "т 4.3",
+-- "тир 4", "t10.2", "4.3". A tier alone means all its steps. nil and the text when none is named.
+local TIER_WORD = {["т"] = true, ["тир"] = true, ["тира"] = true, ["t"] = true, ["tier"] = true}
+function items.tierQuery(text)
+    local t, found, rest, words = tierData(), nil, {}, {}
+    for w in A.lower(text or ""):gmatch("[^ \t\r\n]+") do words[#words + 1] = w end
+    local function name(v, bare)
+        v = v:gsub(",", "."):gsub("%.+$", "")
+        if t.step[v] and not (bare and not v:find(".", 1, true)) then
+            found = found or {}
+            found[v] = true
+            return true
+        end
+        local any
+        if not bare then
+            for _, step in ipairs(t.order) do
+                if step.tier == v then found = found or {}; found[step.key], any = true, true end
+            end
+        end
+        return any
+    end
+    local i = 1
+    while i <= #words do
+        local w = words[i]
+        local head, num = w:match("^([^0-9]*)(%d+[%.,]?%d*[%.,]*)$")
+        if num and (head == "" and name(num, true) or TIER_WORD[head] and name(num)) then i = i + 1
+        elseif TIER_WORD[w] and words[i + 1] and words[i + 1]:find("^%d+[%.,]?%d*[%.,]*$") and name(words[i + 1]) then i = i + 2
+        else rest[#rest + 1] = w; i = i + 1 end
+    end
+    if not found then return nil, text end
+    return found, table.concat(rest, " ")
+end
 -- Whom the item is for: "PALADIN ..." (some classes), "" (any class), nil while its data
 -- is not in: it is asked for in its turn unless noAsk (second value true: it never comes,
 -- the server does not know it).
@@ -1089,6 +1160,9 @@ end
 -- may this class put the item on as far as the tooltip's classes go: true, false (it is
 -- for other classes only), nil while that is not known yet (second value: it never will be)
 function items.classFits(id, class, noAsk)
+    -- a tier piece: the addon's own table knows, nothing is asked of the server
+    local _, own = items.tierOf(id)
+    if own then return own == (class or A.class()) end
     local who, never = items.classesOf(id, noAsk)
     if who == nil then return nil, never end
     if who == "" then return true end
@@ -1448,12 +1522,14 @@ local evidence
 local SERIES = 60                    -- ids of one series lie no further apart
 local function realmEvidence()
     if evidence then return evidence end
-    evidence = {keys = {}, version = {}, ids = {}}
+    evidence = {keys = {}, version = {}, ids = {}, tiers = {}}
     if not items.hasDatabase() then return evidence end
     for id in pairs(A.realm.current() or {}) do
         local c = IC[id]
         if c and (c[6] == 2 or c[6] == 4) and c[4] then
             local where, fam = keyFamily(id)
+            local step = items.tierOf(id)
+            if step then evidence.tiers[step.key] = true end
             if where then evidence.keys[c[4]] = true
             else
                 local t = evidence.ids[c[4]]
@@ -1540,18 +1616,72 @@ local function diffMask(id)
     return m
 end
 items.diffMask = diffMask
-local journalRefresh = A.debounce(0.5, function() if A.fillPicker then A.fillPicker(true) end end)
+-- changes with everything the lists are made of (the index, what is out, the keystone levels):
+-- a list made before is not good any more
+local stamp = 0
+function items.listStamp() return stamp .. "/" .. tostring(items.progressCap()) .. "/" .. tostring(plainValue) end
+local journalRefresh = A.debounce(0.5, function() stamp = stamp + 1; if A.fillPicker then A.fillPicker(true) end end)
 function items.journalChanged()
     srcMask, openCache, capAt, rewards, evidence = {}, {}, nil, nil, nil
     journalRefresh()
 end
 
--- Is the item out on this realm: true or false, and why ("seen", "key", "version", "raid",
--- "plain"; "nokey", "noversion", "closed", "level", "unproven"). A proof from the realm
--- itself comes first, then the source the item has, its level last.
+-- is any of these difficulties (bits) of a raid named by the realm's own list and open
+local function raidOpen(inst, bits)
+    local ej = rawget(_G, "C_EncounterJournal")
+    if not (inst and ej and ej.GetInstanceInfoEx) then return false end
+    for d = 1, 4 do
+        if band(bits, lshift(1, d - 1)) ~= 0 then
+            local ok, opened, _, _, l = pcall(ej.GetInstanceInfoEx, inst, d)
+            if ok and opened and (tonumber(l) or 0) > 0 then return true end
+        end
+    end
+    return false
+end
+-- A step of a tier is out as a whole: its pieces are all made of the same tokens. One piece
+-- met on the realm proves it, or an open raid the tokens drop in. The pieces themselves
+-- have no source in the journal, so by their level alone T4.3 (271) would wait for ever.
+local function tierOut(step)
+    if realmEvidence().tiers[step.key] then return true end
+    local key = "tier" .. step.key
+    local v = openCache[key]
+    if v == nil then
+        v = false
+        for inst, bits in pairs(step.from) do if raidOpen(inst, bits) then v = true break end end
+        openCache[key] = v
+    end
+    return v
+end
+-- every step, in order: {key, label, level, tier, out = does the realm give it now}
+function items.tierSteps()
+    local cap, out = items.progressCap(), {}
+    for i, step in ipairs(tierData().order) do
+        out[i] = {key = step.key, label = step.label, level = step.level, tier = step.tier, out = tierOut(step)
+            or (step.level <= (cap or items.MAX_ILVL) and (not (cap and plainValue) or step.level <= plainValue or original(step.first or 0)))}
+    end
+    return out
+end
+-- has a slot pieces of any of these steps
+function items.slotHasTier(slot, steps)
+    local def = A.slotDef[slot]
+    if not (def and index and steps) then return false end
+    for _, inv in ipairs(def.inv) do
+        for _, id in ipairs(index[inv] or {}) do
+            local step = items.tierOf(id)
+            if step and steps[step.key] then return true end
+        end
+    end
+    return false
+end
+
+-- Is the item out on this realm: true or false, and why ("seen", "tier", "key", "version",
+-- "raid", "plain"; "nokey", "noversion", "closed", "level", "unproven", "notier"). A proof
+-- from the realm itself comes first, then the source the item has, its level last.
 local function release(id, ilvl, cap, name, inv)
     if A.realm.has(id) then return true, "seen" end
     local level = tonumber(ilvl) or 0
+    local step = items.tierOf(id)
+    if step and tierOut(step) then return true, "tier" end
     local where, fam = keyFamily(id, name, inv)
     if where then
         if keyLevelOut(level) then return true, "key" end
@@ -1565,19 +1695,15 @@ local function release(id, ilvl, cap, name, inv)
         -- A named open raid difficulty is stronger evidence than the guessed ilvl step.
         local ej = rawget(_G, "C_EncounterJournal")
         if not (inst and items.instances[inst] and items.instances[inst].raid and ej and ej.GetInstanceInfoEx) then
-            return false, "level"
+            return false, step and "notier" or "level"
         end
-        local mask = diffMask(id)
-        for d = 1, 4 do
-            if band(mask, lshift(1, d - 1)) ~= 0 then
-                local ok, opened, _, _, l = pcall(ej.GetInstanceInfoEx, inst, d)
-                if ok and opened and (tonumber(l) or 0) > 0 then return true, "raid" end
-            end
-        end
+        if raidOpen(inst, diffMask(id)) then return true, "raid" end
         return false, "closed"
     end
     if enc == nil then
-        if cap and plainValue and level > plainValue and not original(id) and not seriesOut(id, level) then return false, "unproven" end
+        if cap and plainValue and level > plainValue and not original(id) and not seriesOut(id, level) then
+            return false, step and "notier" or "unproven"
+        end
         return true, "plain"
     end
     if items.instanceOpen(inst, srcDiff[id]) then return true, "raid" end
@@ -1621,6 +1747,7 @@ local WHY = {
     closed = "Еще не вышла: эта сложность на вашем мире закрыта.",
     level = "Еще не вышла: уровень выше всего, что открыто на вашем мире.",
     unproven = "Не подтверждена: источник неизвестен, а таких вещей на вашем мире еще не встречали.",
+    notier = "Еще не вышла: открытые рейды вашего мира жетонов этого тира не дают, и ни одной такой вещи на нем не встречено.",
 }
 items.WHY_NOT_OUT = WHY
 -- why an item is not out here, nil for one that is (or is not known yet)
@@ -1657,7 +1784,7 @@ local function noteSource(id, enc, inst, diff, ilvl)
 end
 
 local function invalidateIndex()
-    revision = revision + 1
+    revision, stamp = revision + 1, stamp + 1
     index, building, indexedTable = nil, false, nil
     items.gemList, items.instances = {}, {}
     srcEnc, srcDiff, encInstance, openCache, srcMask = {}, {}, {}, {}, {}
@@ -1791,128 +1918,146 @@ local function givesAll(st, want)
     return true
 end
 
+---------------------------------------------------------------- the lists
+-- The filters, made ready once for a whole list.
+-- opt: {armor = {[subclass] = true} or nil, any = true for the gear of every class, text,
+--   tiers = {["4.3"] = true} or nil, instance = id or "none", encounter = id, diff = id,
+--   stats = {[stat] = true} or nil, wish = items.wishlist() or nil,
+--   ownSets = true to leave out what is for other classes only (tier and PvP set pieces),
+--   keep = {[id] = true} never left out, held = true to name what is not out, heldOther = the
+--   same for the other slots (a search alone does not: there would be every keystone level)}
+-- A tier named in the search ("т4.3 шлем") counts instead of the ones ticked.
+local function prepare(opt)
+    local named, rest = items.tierQuery(opt.text)
+    local inst, diff = opt.instance, opt.diff
+    -- the difficulty is a raid's: loot from outside the journal has none, so with that source the filter is off
+    if inst == "none" then diff = nil end
+    return {class = A.class(), armor = opt.armor, any = opt.any, tiers = named or opt.tiers,
+        words = opt.text and A.searchWords(rest or "") or nil, textId = not named and opt.text and tonumber(opt.text) or nil,
+        inst = inst, enc = opt.encounter, diff = diff, bit = diff and diff >= 1 and diff <= 4 and lshift(1, diff - 1) or nil,
+        want = opt.stats and next(opt.stats) and opt.stats or nil, wl = opt.wish, ownSets = opt.ownSets, keep = opt.keep,
+        held = opt.held or named ~= nil or opt.tiers ~= nil, heldOther = opt.heldOther or named ~= nil or opt.tiers ~= nil, keys = A.opt("showKeys"), cap = items.progressCap(),
+        db = items.hasDatabase() and IC or nil}
+end
+-- One item under the filters (x) for the slot it would go to. nil: it is not for this list;
+-- else a word, its level and quality:
+--   "ok" - and: is it wished, by its id, are its classes still to be asked for
+--   "later" - not out on this realm yet - and: is it to be listed all the same
+--   "key" - a keystone item, and those are switched off
+--   "other" - another class's set piece
+--   "wait" - its stats have to come first
+-- ask: false - the server is not asked for the stats
+local function judge(x, id, inv, slot, ask)
+    local name, q, ilvl, classID, subID
+    local c = x.db and x.db[id]
+    if c then name, q, ilvl, classID, subID = c[NAME_FIELD], c[3], c[4], c[6], c[7]
+    else name, q, ilvl, classID, subID = items.info(id) end
+    if not name or name == "" then return nil end
+    if x.textId then
+        -- an id typed in is shown whatever the filters say
+        if id ~= x.textId or (not x.keys and items.isKeystone(id, name, inv)) then return nil end
+        return "ok", ilvl, q
+    end
+    if not items.usable(classID, subID, inv, slot, x.class, x.armor, x.any) then return nil end
+    if x.tiers then
+        local step = items.tierOf(id)
+        if not step or not x.tiers[step.key] then return nil end
+    end
+    if x.inst then
+        local enc = srcEnc[id]
+        if x.inst == "none" then
+            if enc ~= nil then return nil end
+        elseif enc == nil or encInstance[enc] ~= x.inst or (x.enc and enc ~= x.enc) then return nil end
+    end
+    -- every difficulty the item drops on counts, not only the one the journal files it under;
+    -- "10 об." and the like are raid modes: a dungeon's loot is not under them
+    if x.diff then
+        local enc = srcEnc[id]
+        local info = enc and items.instances[encInstance[enc]]
+        if not (info and info.raid and (srcDiff[id] == x.diff or (x.bit and band(diffMask(id), x.bit) ~= 0))) then return nil end
+    end
+    if x.words and not A.searchHit(x.words, name) then return nil end
+    local wish, exact
+    if x.wl then wish, exact = items.wishOf(id, name, x.wl) end
+    -- switched off: only counted, so that a list can say what it leaves out
+    local off = not x.keys and items.isKeystone(id, name, inv)
+    -- not out yet on this realm (a wished item is shown anyway); shirts and tabards have no
+    -- level that matters
+    if not exact and not legendOut(id, q, ilvl, x.cap) and isFuture(id, ilvl, inv ~= 4 and inv ~= 19 and x.cap or nil, name, inv) then
+        if off then return nil end
+        local show = x.held and not (x.ownSets and items.classFits(id, x.class, true) == false)
+        if show and x.want then
+            -- a stat filter goes by the stats known by now: nothing is asked for
+            local st = items.loaded(id) and items.statsOf(id)
+            show = st and givesAll(st, x.want)
+        end
+        return "later", ilvl, q, show and true or false
+    end
+    if off then return "key", ilvl, q end
+    -- A piece of another class's set (tier, PvP) the class cannot put on: left out unless
+    -- asked for; a wish and the items kept stay. One whose data is not in yet stays listed
+    -- meanwhile (with the stat filter it waits for its data there anyway).
+    local unread
+    if x.ownSets and not wish and not (x.keep and x.keep[id]) then
+        local fit, never = items.classFits(id, x.class, true)
+        if fit == false then return "other", ilvl, q end
+        unread = fit == nil and not never and not x.want
+    end
+    if x.want then
+        local st, never
+        if ask == false and not items.loaded(id) then st, never = nil, hasFailed(id)
+        else st, never = items.statsOf(id) end
+        if not st then
+            if never then return nil end
+            return "wait", ilvl, q
+        end
+        if not givesAll(st, x.want) then return nil end
+    end
+    return "ok", ilvl, q, wish and true or false, exact and true or false, unread
+end
+-- wished first, then the level, the quality, the newest: {id, level, quality, 0 = wished or 1}
+local function byWorth(a, b)
+    if a[4] ~= b[4] then return a[4] < b[4] end
+    if a[2] ~= b[2] then return a[2] > b[2] end
+    if a[3] ~= b[3] then return a[3] > b[3] end
+    return a[1] > b[1]
+end
+
 -- Item ids for a slot, how many more would pass but are not out yet on this realm, how
 -- many wait for their data (the stat filter, the classes not read yet), the wishes among
 -- them ({[id] = exact}), and how many are left out as other classes' set pieces.
--- opt: {armor = {[subclass] = true} or nil, text, instance = id or "none", encounter = id,
---   diff = id, stats = {[stat] = true} or nil, wish = items.wishlist() or nil,
---   ownSets = true to leave out what the tooltip gives to other classes only (tier and
---   PvP set pieces), keep = {[id] = true} never left out, held = true to name what is not out}
--- After the note: the ids not out yet that pass the other filters (opt.held), and how many
--- keystone items the lists hold back only because they are switched off.
+-- After the note: the ids not out yet that pass the other filters (when asked for), and how
+-- many keystone items the lists hold back only because they are switched off.
 -- The ArimLoot wishes come first; a wished item itself (not its other difficulty) is
 -- listed even before it is out on this realm.
 function items.candidates(slot, opt)
     local def = A.slotDef[slot]
     if (index or building) and rawget(_G, "ItemsCache") ~= indexedTable then items.buildIndex() end
     if not def or not index then return {}, 0, 0, {}, 0, nil, {}, 0 end
-    opt = opt or {}
-    local held, keyed = {}, 0
-    local words = opt.text and A.searchWords(opt.text)
-    local textId = opt.text and tonumber(opt.text)
-    local class = A.class()
-    local found = {}
-    local db = items.hasDatabase() and IC
-    local wantInst, wantEnc, wantDiff = opt.instance, opt.encounter, opt.diff
-    local want = opt.stats and next(opt.stats) and opt.stats or nil
-    local wl = opt.wish
-    local keys, cap = A.opt("showKeys"), items.progressCap()
-    local later, waiting, wished = 0, 0, {}
-    local ownSets, keep, others, ask = opt.ownSets, opt.keep, 0, nil
-    -- the difficulty is a raid's: loot from outside the journal has none, so with that source the filter is off
-    if wantInst == "none" then wantDiff = nil end
-    local wantBit = wantDiff and wantDiff >= 1 and wantDiff <= 4 and lshift(1, wantDiff - 1) or nil
+    local x = prepare(opt or {})
+    local found, held, wished, ask = {}, {}, {}, nil
+    local later, waiting, others, keyed = 0, 0, 0, 0
     for _, inv in ipairs(def.inv) do
-        local b = index[inv]
-        if b then
-            for i = 1, #b do
-                local id = b[i]
-                local name, q, ilvl, classID, subID
-                local c = db and db[id]
+        for _, id in ipairs(index[inv] or {}) do
+            local what, ilvl, q, a, b, c = judge(x, id, inv, slot)
+            if what == "ok" then
+                if a then wished[id] = b end
+                found[#found + 1] = {id, ilvl or 0, q or 0, a and 0 or 1}
                 if c then
-                    name, q, ilvl, classID, subID = c[NAME_FIELD], c[3], c[4], c[6], c[7]
-                else
-                    name, q, ilvl, classID, subID = items.info(id)
+                    waiting = waiting + 1
+                    ask = ask or {}
+                    ask[id] = true
                 end
-                -- switched off: only counted, so that a list can say what it leaves out
-                local off = not keys and name and name ~= "" and items.isKeystone(id, name, inv)
-                if name and name ~= "" then
-                    local ok
-                    if textId then
-                        ok = id == textId and not off
-                    else
-                        ok = items.usable(classID, subID, inv, slot, class, opt.armor)
-                        if ok and wantInst then
-                            local enc = srcEnc[id]
-                            if wantInst == "none" then ok = enc == nil
-                            else
-                                ok = enc ~= nil and encInstance[enc] == wantInst
-                                if ok and wantEnc then ok = enc == wantEnc end
-                            end
-                        end
-                        -- every difficulty the item drops on counts, not only the one the journal files it under;
-                        -- "10 об." and the like are raid modes: a dungeon's loot is not under them
-                        if ok and wantDiff then
-                            local enc = srcEnc[id]
-                            local info = enc and items.instances[encInstance[enc]]
-                            ok = info ~= nil and info.raid and (srcDiff[id] == wantDiff or (wantBit ~= nil and band(diffMask(id), wantBit) ~= 0)) or false
-                        end
-                        if ok and words then ok = A.searchHit(words, name) end
-                        local wish, exact
-                        if ok and wl then wish, exact = items.wishOf(id, name, wl) end
-                        -- not out yet on this realm (an id typed in is shown anyway, a
-                        -- wished item too); shirts and tabards have no level that matters
-                        if ok and not exact and not legendOut(id, q, ilvl, cap)
-                            and isFuture(id, ilvl, inv ~= 4 and inv ~= 19 and cap or nil, name, inv) then
-                            ok = false
-                            if not off then
-                                later = later + 1
-                                if opt.held and not (ownSets and items.classFits(id, class, true) == false) then
-                                    -- a stat filter goes by the stats known by now: nothing is asked for
-                                    local st = want and items.loaded(id) and items.statsOf(id)
-                                    if not want or (st and givesAll(st, want)) then held[#held + 1] = {id, ilvl or 0, q or 0, 0} end
-                                end
-                            end
-                        end
-                        if ok and off then ok, keyed = false, keyed + 1 end
-                        -- a piece of another class's set (tier, PvP) the class cannot put
-                        -- on: left out unless asked for; a wish and the items kept stay.
-                        -- One whose data is not in yet stays listed meanwhile and is asked
-                        -- for below, in the list's order (with the stat filter it waits
-                        -- for its data there anyway)
-                        if ok and ownSets and not wish and not (keep and keep[id]) then
-                            local fit, never = items.classFits(id, class, true)
-                            if fit == false then ok, others = false, others + 1
-                            elseif fit == nil and not never and not want then
-                                waiting = waiting + 1
-                                ask = ask or {}
-                                ask[id] = true
-                            end
-                        end
-                        -- the ticked stats, once the item's data is in (asked for in turns)
-                        if ok and want then
-                            local st, never = items.statsOf(id)
-                            if st then ok = givesAll(st, want)
-                            else
-                                ok = false
-                                if not never then waiting = waiting + 1 end
-                            end
-                        end
-                        if ok and wish then wished[id] = exact and true or false end
-                    end
-                    if ok then found[#found + 1] = {id, ilvl or 0, q or 0, wished[id] ~= nil and 0 or 1} end
-                end
-            end
+            elseif what == "later" then
+                later = later + 1
+                if a then held[#held + 1] = {id, ilvl or 0, q or 0, 0} end
+            elseif what == "key" then keyed = keyed + 1
+            elseif what == "other" then others = others + 1
+            elseif what == "wait" then waiting = waiting + 1 end
         end
     end
-    local function order(a, b)
-        if a[4] ~= b[4] then return a[4] < b[4] end
-        if a[2] ~= b[2] then return a[2] > b[2] end
-        if a[3] ~= b[3] then return a[3] > b[3] end
-        return a[1] > b[1]
-    end
-    sort(found, order)
-    sort(held, order)
+    sort(found, byWorth)
+    sort(held, byWorth)
     local out = {}
     for i = 1, #found do out[i] = found[i][1] end
     for i = 1, #held do held[i] = held[i][1] end
@@ -1920,19 +2065,20 @@ function items.candidates(slot, opt)
     if ask then for i = 1, #out do if ask[out[i]] then items.requestLater(out[i]) end end end
     -- An id typed in that the lists do not hold (they keep epics of item level 200+ with
     -- a name in this language): the item itself is asked of the game. note says what came
-    -- of it: {id, state = "outside" (listed now, with why), "slot" (it is for another slot),
-    -- "loading", "unknown"}
+    -- of it: {id, state = "outside" (listed now, with why), "slot" (it is for another slot:
+    -- inv says which, nil: it is not worn at all), "keys", "loading", "unknown"}
     local note
+    local textId = x.textId
     if textId and not out[1] and textId > 0 then
         local name, q, ilvl, classID, _, inv = items.info(textId)
-        if name and inv and inv > 0 then
-            if def.accept[inv] and not keys and items.isKeystone(textId, name, inv) then
+        if name and inv and HOME[inv] then
+            if not x.keys and items.isKeystone(textId, name, inv) then
                 note = {id = textId, state = "keys", name = name}
             elseif def.accept[inv] then
                 out[1] = textId
                 note = {id = textId, state = "outside", name = name, quality = q, ilvl = ilvl}
             else
-                note = {id = textId, state = "slot", name = name}
+                note = {id = textId, state = "slot", name = name, inv = inv}
             end
         elseif name then
             note = {id = textId, state = "slot", name = name}
@@ -1944,6 +2090,110 @@ function items.candidates(slot, opt)
         end
     end
     return out, later, waiting, wished, others, note, held, keyed
+end
+
+-- The same filters over all the other slots: what the list shows after the slot's own items.
+-- It reads the whole index, so it goes in steps. Returns the result, filled as it goes, and
+-- the step: call it until it says true.
+--   {groups = {{slot = the slot they go to, ids = {...}}, ...} in the order of the doll,
+--    n = how many items, held = {[id] = true} the ones not out yet (at the end of their
+--    group), later = how many of them are only counted, ask = {[id] = true} those whose classes are not read, unread = {ids} those left
+--    out because the stat filter does not know their stats: the server is not asked for them}
+local LAST_SLOTS = {[4] = true, [19] = true}
+function items.otherSlots(slot, opt)
+    local res = {groups = {}, n = 0, later = 0, held = {}, ask = {}, unread = {}}
+    local def, from = A.slotDef[slot], index
+    if not def or not from then return res, function() return true end end
+    local x = prepare(opt or {})
+    -- (asked to name them always, so that only what passes every filter is counted)
+    local show = x.heldOther
+    x.held = true
+    -- the types of the other slots; a weapon type of this slot too: what its hand cannot
+    -- hold may go to the other one
+    local types, bySlot = {}, {}
+    for inv in pairs(from) do
+        local home = HOME[inv]
+        if home and home ~= slot and not (def.accept[inv] and inv ~= 13 and inv ~= 17) then types[#types + 1] = inv end
+    end
+    local waiting, at, i, sorting = {}, 1, 0, nil
+    local function step()
+        if index ~= from then return true end
+        if sorting then
+            local g = res.groups[sorting]
+            if g then
+                sort(g.list, byWorth)
+                sort(g.late, byWorth)
+                g.ids = {}
+                for _, e in ipairs(g.list) do g.ids[#g.ids + 1] = e[1] end
+                for _, e in ipairs(g.late) do g.ids[#g.ids + 1] = e[1]; res.held[e[1]] = true end
+                res.n = res.n + #g.ids
+                g.list, g.late = nil, nil
+                sorting = sorting + 1
+                return false
+            end
+            -- the best level first; by level only: there may be thousands of them
+            local levels = {}
+            for lvl in pairs(waiting) do levels[#levels + 1] = lvl end
+            sort(levels, function(a, b) return a > b end)
+            for _, lvl in ipairs(levels) do
+                for _, id in ipairs(waiting[lvl]) do res.unread[#res.unread + 1] = id end
+            end
+            return true
+        end
+        for _ = 1, 40 do
+            local inv = types[at]
+            if not inv then
+                -- the doll's order, shirts and tabards last
+                for pass = 1, 2 do
+                    for _, d in ipairs(A.SLOTS) do
+                        local g = bySlot[d.slot]
+                        if g and (LAST_SLOTS[d.slot] or false) == (pass == 2) then res.groups[#res.groups + 1] = g end
+                    end
+                end
+                sorting = 1
+                return false
+            end
+            i = i + 1
+            local id = from[inv][i]
+            if not id then at, i = at + 1, 0
+            else
+                local home = HOME[inv]
+                local mine = false
+                if def.accept[inv] then
+                    local _, _, _, classID, subID = items.info(id)
+                    mine = items.usable(classID, subID, inv, slot, x.class, x.armor, x.any)
+                end
+                if not mine then
+                    local what, ilvl, q, a, _, c = judge(x, id, inv, home, false)
+                    if what == "later" and a and not show then res.later = res.later + 1
+                    elseif what == "ok" or (what == "later" and a) then
+                        local g = bySlot[home]
+                        if not g then g = {slot = home, list = {}, late = {}}; bySlot[home] = g end
+                        local t = what == "ok" and g.list or g.late
+                        t[#t + 1] = {id, ilvl or 0, q or 0, what == "ok" and a and 0 or 1}
+                        if what == "ok" and c then res.ask[id] = true end
+                    elseif what == "wait" then
+                        local t = waiting[ilvl or 0]
+                        if not t then t = {}; waiting[ilvl or 0] = t end
+                        t[#t + 1] = id
+                    end
+                end
+            end
+        end
+        return false
+    end
+    -- an id typed in that the lists do not hold, of an item for another slot
+    if x.textId then
+        local name, q, ilvl, _, _, inv = items.info(x.textId)
+        local home = name and HOME[inv or 0]
+        if home and not def.accept[inv] and (x.keys or not items.isKeystone(x.textId, name, inv)) then
+            res.groups[1] = {slot = home, ids = {x.textId}}
+            res.n = 1
+            if items.releaseText(x.textId) then res.held[x.textId] = true end
+        end
+        return res, function() return true end
+    end
+    return res, step
 end
 
 ---------------------------------------------------------------- forgetting
@@ -1959,7 +2209,7 @@ function items.clearCaches()
     gemCache, gemItemCache, itemSet = {}, {}, nil
     uniqueByEnch = nil
     realmVersion, kindLevel, loadedKinds, wornKind = {}, nil, nil, {}
-    itemClasses = {}
+    itemClasses, tierIndex = {}, nil
     -- what failed to load may be asked for again
     failed, noStatsAt = {}, {}
 end

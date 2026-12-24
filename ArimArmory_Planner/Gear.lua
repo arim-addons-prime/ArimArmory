@@ -72,7 +72,7 @@ local function detectExtra(slot, e)
     for i = 2, tip:NumLines() do
         local fs = _G["ArimArmoryScanTipTextLeft" .. i]
         local text = fs and fs:GetText()
-        if text and names[A.lower((A.plain(text):gsub("^%s+", ""):gsub("%s+$", "")))] then empty = empty + 1 end
+        if text and names[A.lower((A.plain(text):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")))] then empty = empty + 1 end
     end
     local filled = 0
     for i = 1, 4 do if (e.gems[i] or 0) > 0 then filled = filled + 1 end end
@@ -180,7 +180,7 @@ local function realEnchant(unit, slot, e)
     for i = 2, tip:NumLines() do
         local fs = _G["ArimArmoryScanTipTextLeft" .. i]
         local text = fs and fs:GetText()
-        local plain = text and A.plain(text):gsub("^%s+", ""):gsub("%s+$", "")
+        local plain = text and A.plain(text):gsub("^[ \t\r\n]+", ""):gsub("[ \t\r\n]+$", "")
         -- an illusion's line: "Иллюзия: ..." or a name in the illusions' pink (21456 "Возрождение")
         if plain and (plain:find("^Иллюзия") or text:find("|c%x%x[Ff][Ff]7[Ff][Ff][Ff]")) then
             sawIllusion = true
