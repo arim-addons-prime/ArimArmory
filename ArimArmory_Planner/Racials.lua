@@ -6,9 +6,13 @@ local A = ArimArmory
 -- an allied race's sign a fourth choice (+attack power, +spell power or +stamina). The sign is
 -- the race's own unless the player picked or bought another. A few races also have a passive
 -- spell of their own (the Naga's swimming, the Forsaken's water breathing).
+-- The sign's passive that is on the character counts as it is, on both sides of a plan: it is
+-- not offered as a choice. The allied races' gift is: a set can be counted with any of the
+-- three or without (racials.allied).
 -- An entry: {spell = id, name, icon, fx = D.racialFx[id] or nil, choice = the flyout spell when
--- the entry is one of the options of a sign (nil: always on), active = the player: a choice
--- counts while its aura is on him (true / false); nil for another character}
+-- the entry is one of the options of a sign (nil: always on), kind = "sp", "ap" or "sta" for an
+-- option of the allied gift, active = the player: a choice counts while its aura is on him
+-- (true / false); nil for another character}
 local D = A.data
 local racials = {}
 A.racials = racials
@@ -22,7 +26,7 @@ local CLASS_ID = {WARRIOR = 1, PALADIN = 2, HUNTER = 3, ROGUE = 4, PRIEST = 5, D
 local known      -- every racial passive of the data: [spell] = {classMask, choice}
 local ids        -- the player's racials: {{spell, choice}, ...} (the spellbook, the sign, the race)
 local cache      -- the player's entries (ids with the auras on him)
-local groups, groupsOf      -- the player's choices (racials.choices) and the list they were made of
+local gift, giftOf          -- the allied gift (racials.allied) and the list it was made of
 
 local function knownSet()
     if known then return known end
@@ -61,6 +65,23 @@ local function optionsOf(flyout)
         if out then return out end
     end
 end
+
+-- which of the allied races' three gifts a spell is: "sp", "ap", "sta" and its size, or nil.
+-- They are the same for every allied race; its flyout is the one with attack power in it.
+local function kindOf(id)
+    local flyout = (knownSet()[id] or {})[2]
+    if not flyout or flyout == 0 then return nil end
+    local allied = false
+    for _, o in ipairs(optionsOf(flyout) or {}) do
+        for _, f in ipairs((D.racialFx and D.racialFx[o]) or {}) do if f[1] == 99 then allied = true end end
+    end
+    for _, f in ipairs(allied and D.racialFx[id] or {}) do
+        if f[1] == 99 then return "ap", f[4] end
+        if f[1] == 13 or f[1] == 135 then return "sp", f[4] end
+        if f[1] == 29 and f[2] == 2 then return "sta", f[4] end
+    end
+end
+racials.kindOf = kindOf
 
 ---------------------------------------------------------------- where the player's come from
 -- the spellbook, every tab (the zodiac options are known spells the Sirus spellbook hides
@@ -170,7 +191,9 @@ function racials.list()
     local on = aurasOn()
     local out = {}
     for _, r in ipairs(ids) do
-        out[#out + 1] = entry(r[1], r[2], r[2] == 0 or on[r[1]] == true)
+        local e = entry(r[1], r[2], r[2] == 0 or on[r[1]] == true)
+        e.kind, e.value = kindOf(r[1])
+        out[#out + 1] = e
     end
     cache = out
     return out
@@ -197,90 +220,80 @@ function racials.forRace(race, class)
     return out
 end
 
----------------------------------------------------------------- the choices
--- the allied races' second choice: one of its options gives attack power
-local function isAllied(spells)
-    for _, id in ipairs(spells) do
-        for _, f in ipairs((D.racialFx and D.racialFx[id]) or {}) do
-            if f[1] == 99 then return true end
-        end
-    end
-    return false
-end
--- a flyout of the data with the three allied options, for a character that has none
-local function anyAllied()
-    local best
-    for _, list in pairs(D.racials or {}) do
-        for _, r in ipairs(list) do
-            local f = r[3] or 0
-            if f ~= 0 and (not best or f < best) and isAllied({r[1]}) then best = f end
-        end
-    end
-    return best
-end
-
--- The choices of the player: {{flyout = id, title, own = the character has this choice,
--- allied, actual = the option on him now (nil: none seen), options = {entries}}, ...}.
--- A character without an allied race's sign still gets the allied choice (own = false):
--- a set may be counted with it ("what if").
-function racials.choices()
+---------------------------------------------------------------- the allied races' gift
+local ORDER = {"sp", "ap", "sta"}
+-- {own = the character is of an allied race, actual = the gift on him now (nil: none seen),
+--  guess = the one that suits his role when the game does not show it, options = {entries}}
+-- For another race own is false: a set may still be counted with a gift ("what if").
+function racials.allied()
     local list = racials.list()
-    if groups and groupsOf == list then return groups end
-    local out, by = {}, {}
+    if gift and giftOf == list then return gift end
+    local a = {own = false, options = {}}
+    local by = {}
     for _, e in ipairs(list) do
-        if e.choice then
-            local g = by[e.choice]
-            if not g then
-                g = {flyout = e.choice, own = true, options = {}}
-                by[e.choice] = g
-                out[#out + 1] = g
-            end
-            g.options[#g.options + 1] = e
-            if e.active then g.actual = e.spell end
+        if e.kind then
+            a.own, by[e.kind] = true, e
+            if e.active then a.actual = e.kind end
         end
     end
-    local hasAllied = false
-    for _, g in ipairs(out) do
-        local spells = {}
-        for _, e in ipairs(g.options) do spells[#spells + 1] = e.spell end
-        g.allied = isAllied(spells)
-        hasAllied = hasAllied or g.allied
-        g.title = g.allied and "Союзная способность" or "Навык созвездия"
+    if not a.own then
+        -- any of the data: the lowest number, so that it is always the same one
+        local ids = {}
+        for id, r in pairs(knownSet()) do if r[2] ~= 0 and kindOf(id) then ids[#ids + 1] = id end end
+        table.sort(ids)
+        for _, id in ipairs(ids) do
+            local kind, value = kindOf(id)
+            if not by[kind] then
+                local e = entry(id, knownSet()[id][2], false)
+                e.kind, e.value = kind, value
+                by[kind] = e
+            end
+        end
     end
-    if not hasAllied then
-        local f = anyAllied()
-        local g = f and {flyout = f, own = false, allied = true, title = "Союзная способность", options = {}}
-        for _, id in ipairs((f and optionsOf(f)) or {}) do g.options[#g.options + 1] = entry(id, f, false) end
-        if g and g.options[1] then out[#out + 1] = g end
+    local best
+    for _, k in ipairs(ORDER) do
+        local e = by[k]
+        if e then
+            a.options[#a.options + 1] = e
+            if a.own and not a.actual and A.stats and A.stats.value then
+                local v = A.stats.value({[k] = e.value})
+                if not best or v > best then best, a.guess = v, k end
+            end
+        end
     end
-    groups, groupsOf = out, list
-    return out
+    gift, giftOf = a, list
+    return a
+end
+-- the gift a set is counted with, and the one the character has: "sp", "ap", "sta" or nil.
+-- pick (Buffs.lua cfg.racial): {allied = one of them, or false for none}; nil: as on the
+-- character. A gift the game does not show on him is what the set says, on BOTH sides: the
+-- pick then tells which one he has, and changes no number by itself.
+function racials.gifts(pick)
+    local a = racials.allied()
+    local want
+    if type(pick) == "table" then want = pick.allied end
+    local mine = a.own and (a.actual or want or a.guess) or nil
+    if want == nil then return mine, mine end
+    return want or nil, mine
 end
 
--- The racials in effect. live: on the character now. Else under a set's choice (pick =
--- {[flyout] = spell}, Buffs.lua cfg.racial). A choice of the character's own whose option
--- could not be told on him (no aura seen) takes the set's pick on BOTH sides: the pick then
--- says which one he has, and changes no number by itself.
+-- The racials in effect: live: on the character now, else under a set's choice (pick).
 function racials.effective(pick, live)
     local out = {}
     for _, e in ipairs(racials.list()) do
-        if not e.choice then out[#out + 1] = e end
+        if not e.kind and e.active ~= false then out[#out + 1] = e end
     end
-    for _, g in ipairs(racials.choices()) do
-        local want = type(pick) == "table" and pick[g.flyout] or nil
-        local chosen
-        if live then chosen = g.actual or (g.own and want) or nil
-        else chosen = want or g.actual end
-        for _, e in ipairs(g.options) do
-            if e.spell == chosen then out[#out + 1] = e end
-        end
+    local kind, mine = racials.gifts(pick)
+    if live then kind = mine end
+    for _, e in ipairs(racials.allied().options) do
+        if e.kind == kind then out[#out + 1] = e end
     end
     return out
 end
 
-local function dropAll() ids = nil; cache = nil; groups = nil end
+local function dropAll() ids = nil; cache = nil; gift = nil end
 A.on("SPELLS_CHANGED", dropAll)
 A.on("LEARNED_SPELL_IN_TAB", dropAll)
 -- picking another zodiac option changes an aura, not the spellbook
-A.on("UNIT_AURA", function(_, unit) if unit == "player" then cache = nil; groups = nil end end)
+A.on("UNIT_AURA", function(_, unit) if unit == "player" then cache = nil; gift = nil end end)
 A.listen("UNLOAD", function() dropAll(); known = nil end)

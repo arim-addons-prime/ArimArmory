@@ -205,16 +205,25 @@ end
 -- compared - the same gear with alchemy and without. A plan that is not a saved set (what
 -- is worn, a draft) uses the character's (A.cdb.buffs).
 -- {enabled, imp, sel = {buff key = true}, alchemy, own, prof = {[skill line] = true / false},
---  racial = {[choice] = spell}}
+--  racial = {allied = the allied race's gift: "sp", "ap", "sta", or false for none}}
 local function fix(c)
     if type(c.sel) ~= "table" then c.sel = {} end
     -- alchemy: nil = by the profession, true / false = set by hand
     if c.alchemy ~= nil and type(c.alchemy) ~= "boolean" then c.alchemy = nil end
     -- own: false = the own auras are not counted by themselves (nil: they are, the default)
     if c.own ~= nil and c.own ~= false then c.own = nil end
-    -- prof: the other professions set by hand; racial: the option picked of a racial choice
+    -- prof: the other professions set by hand; racial: the allied race's gift
     if c.prof ~= nil and type(c.prof) ~= "table" then c.prof = nil end
     if c.racial ~= nil and type(c.racial) ~= "table" then c.racial = nil end
+    -- until 1.10 it was {[flyout spell] = option}, the sign's passives among them
+    for k, v in pairs(c.racial or {}) do
+        if k ~= "allied" then
+            local gift = c.racial.allied
+            for _, id in pairs(c.racial) do if gift == nil then gift = A.racials and A.racials.kindOf(id) end end
+            c.racial = gift ~= nil and {allied = gift} or nil
+            break
+        end
+    end
     return c
 end
 function buffs.charCfg()
@@ -425,18 +434,12 @@ local function profTotals(map, realMap)
     return t
 end
 
----------------------------------------------------------------- racial choice of a set
--- the option of a racial choice picked for the set (Racials.lua, racials.choices), nil: as
--- on the character
-function buffs.racialPick(flyout)
-    local c = buffs.cfg()
-    return c.racial and c.racial[flyout]
-end
-function buffs.setRacial(flyout, spell)
-    local c = buffs.cfg()
-    c.racial = c.racial or {}
-    c.racial[flyout] = spell
-    if not next(c.racial) then c.racial = nil end
+---------------------------------------------------------------- the allied race's gift of a set
+-- the one the set is counted with, the one the character has (racials.gifts)
+function buffs.gift() return A.racials.gifts(buffs.cfg().racial) end
+-- "sp", "ap", "sta", false: without it; nil: as on the character
+function buffs.setGift(kind)
+    buffs.cfg().racial = kind ~= nil and {allied = kind} or nil
     A.fire("BUFFS_CHANGED")
 end
 
@@ -674,7 +677,7 @@ end
 -- that has no choice of its own: what is worn, a set saved before sets kept theirs);
 -- opts.foreign: the gear of another player's set (false: this character's).
 -- Also profs = {[skill] = true / false} of the set (nil with real: nothing is held back),
--- racial = the picked options, cfg.
+-- racial = the allied race's gift picked, cfg.
 function buffs.state(cfg, opts)
     local found, mix = buffs.scan()
     local present = {}

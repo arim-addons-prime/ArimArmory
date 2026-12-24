@@ -239,13 +239,7 @@ end
 local function show(fn, name)
     A.open()
     -- the planner's own guard: the same question as everywhere a plan is replaced
-    if A.guard then A.guard(fn) return end
-    local p = A.state and A.state.plan
-    if p and p.dirty then
-        A.confirm("«" .. p.name .. "» не сохранен", fn, "Не сохранять", "Отмена")
-    else
-        fn()
-    end
+    if A.guard then A.guard(fn) else fn() end
 end
 
 -- from: who sent it; nil for one's own link (the set as it was shared, opened unsaved)

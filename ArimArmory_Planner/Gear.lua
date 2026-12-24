@@ -722,7 +722,12 @@ function gear.compute(g, profs)
     if mainInv == 17 and not r.slots[17] then
         ilvlSum = ilvlSum + (r.slots[16].ilvl or 0)
     end
-    r.ilvl = ilvlSum / 17
+    -- The number of the character window comes from the server, whole. By the characters it
+    -- was compared on, it is the sum of the 17 slots without the head, over 16, rounded down;
+    -- gear.ownLevel puts the character's own sets on the server's number exactly.
+    r.ilvlAll = ilvlSum / 17
+    r.ilvlRaw = (ilvlSum - (r.slots[1] and r.slots[1].ilvl or 0)) / 16
+    r.ilvl = floor(r.ilvlRaw + 1e-6)
     -- jewelcrafter gems (Dragon's Eye) are unique: three at most
     r.jcGems = jcGems
     if jcGems > 3 then r.warn.jc = jcGems end
@@ -750,6 +755,33 @@ function gear.compute(g, profs)
         r.sets[#r.sets + 1] = entry
     end
     table.sort(r.sets, function(a, b) return a.count > b.count end)
+    return r
+end
+
+-- The server's own item level of what is worn: base is gear.compute of it. Where the formula
+-- gives another whole number, the sets of this character are moved by the difference.
+-- After a change of gear the server's answer comes a moment later: till then the old one is
+-- not taken for the new gear.
+local levelFix, fixRaw, fixValue, staleAt = 0, nil, nil, nil
+function gear.matchLevel(base)
+    local get = rawget(_G, "GetAverageItemLevel")
+    if type(get) ~= "function" or base.missing > 0 or base.ilvlRaw <= 0 then return end
+    for _, s in pairs(base.slots) do if not s.ilvl then return end end
+    local ok, v = pcall(get)
+    v = ok and tonumber(v) or nil
+    if not v or v <= 0 then return end
+    if fixRaw and v == fixValue and base.ilvlRaw ~= fixRaw then
+        staleAt = staleAt or GetTime()
+        if GetTime() - staleAt < 3 then return end
+    end
+    staleAt, fixRaw, fixValue = nil, base.ilvlRaw, v
+    local mine = floor(base.ilvlRaw + 1e-6)
+    v = floor(v + 1e-6)
+    levelFix = (v > mine and v - base.ilvlRaw) or (v < mine and v + .999 - base.ilvlRaw) or 0
+end
+-- the item level of a set of this character, as the game would show it
+function gear.ownLevel(r)
+    if r.ilvlRaw > 0 then r.ilvl = max(0, floor(r.ilvlRaw + levelFix + 1e-6)) end
     return r
 end
 

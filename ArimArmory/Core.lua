@@ -296,7 +296,7 @@ local function initDB()
     if type(db.opt) ~= "table" then db.opt = {} end
     if type(db.pos) ~= "table" then db.pos = {} end
     if type(db.hiddenStats) ~= "table" then db.hiddenStats = {} end
-    for _, k in ipairs({"favGems", "gemLock", "deltaMode", "hiddenGroups"}) do
+    for _, k in ipairs({"favGems", "gemLock", "deltaMode", "hiddenGroups", "setClass"}) do
         if type(db[k]) ~= "table" then db[k] = {} end
     end
     -- 1.3.0 kept every click: a kind it hid by default (+25, +36, +40, Глаз химеры, ...) clicked
@@ -321,7 +321,10 @@ local function initDB()
     end
     cdb.sets = clean
     cdb.seq = tonumber(cdb.seq) or 0
+    if type(cdb.current) == "table" and type(cdb.current.name) == "string" then cdb.current.name = A.fixTyped(cdb.current.name) end
     for _, s in ipairs(cdb.sets) do
+        -- a name typed while the game took Russian letters for Latin ones
+        s.name = A.fixTyped(s.name)
         s.id = tonumber(s.id) or 0
         if s.id <= 0 or s.id > cdb.seq then cdb.seq = cdb.seq + 1; s.id = cdb.seq end
     end
@@ -365,34 +368,75 @@ function A.plural(n, one, few, many)
     return many
 end
 
--- Cyrillic-aware lower case (string.lower only knows ASCII); ё counts as е.
+-- Cyrillic-aware lower case; ё counts as е. The client's own string.lower is left out: what it
+-- does with Cyrillic depends on the system's code page.
 local cyrLower = {["\208\129"] = "\208\181", ["\209\145"] = "\208\181"}
 for b = 144, 159 do cyrLower["\208" .. string.char(b)] = "\208" .. string.char(b + 32) end
 for b = 160, 175 do cyrLower["\208" .. string.char(b)] = "\209" .. string.char(b - 32) end
+local latLower = {}
+for b = 65, 90 do latLower[string.char(b)] = string.char(b + 32) end
 function A.lower(s)
-    return (tostring(s or ""):lower():gsub("[\208\209][\128-\191]", cyrLower))
+    return (tostring(s or ""):gsub("[A-Z]", latLower):gsub("[\208\209][\128-\191]", cyrLower))
 end
+
+-- Text typed into the game's boxes. On some systems (Wine on a Mac, a Windows without the
+-- Russian code page) a Russian letter comes as the Latin one of the same byte: "Òåñò" for
+-- "Тест". Such letters are put back; a text with real Cyrillic is left as it is.
+function A.fixTyped(s)
+    s = tostring(s or "")
+    if not s:find("\195[\128-\191]") or s:find("[\208\209][\128-\191]") then return s end
+    s = s:gsub("\195([\128-\191])", function(c)
+        local b = c:byte()
+        return b < 176 and "\208" .. string.char(b + 16) or "\209" .. string.char(b - 48)
+    end)
+    return (s:gsub("\194\168", "\208\129"):gsub("\194\184", "\209\145"))
+end
+-- The same keys on the Russian layout: "ikzgf" is "шляпа" typed with the Latin one on. Used by
+-- the searches only, beside the word as it is. nil: no Latin letter in it.
+local ruKey = {}
+do
+    local lat = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`{}:\"<>~"
+    local rus = "йцукенгшщзхъфывапролджэячсмитьбюехъжэбюе"
+    local i = 0
+    for ch in rus:gmatch("[\208\209][\128-\191]") do i = i + 1; ruKey[lat:sub(i, i)] = ch end
+end
+function A.otherLayout(w)
+    if not w:find("[a-z]") or w:find("[\208\209]") then return nil end
+    return (w:gsub(".", ruKey))
+end
+-- what the game gave instead of the letters: question marks only
+function A.lostLetters(s) return s ~= nil and s:find("%?%?") ~= nil and s:find("^[%? ]+$") ~= nil end
 
 -- Search words of a text box, lower case and without the Russian word ending, so
 -- "мягкий" also finds "Мягкое Око дракона" and "черные" finds "черный". Longer
 -- endings first; at least three letters stay (a Cyrillic letter is two bytes).
 local ENDINGS = {"ыми", "ими", "ого", "его", "ому", "ему", "ий", "ый", "ой", "ая", "яя", "ое", "ее", "ие", "ые",
     "ую", "юю", "ых", "их", "ым", "им", "ом", "ем", "ам", "ям", "ах", "ях", "а", "я", "ы", "и", "о", "е", "у", "ю", "ь", "й"}
+local function stem(w)
+    for _, e in ipairs(ENDINGS) do
+        if #w - #e >= 6 and w:sub(-#e) == e then return w:sub(1, -#e - 1) end
+    end
+    return w
+end
+-- alt[i]: the i-th word as if it was typed on the Russian layout; whole[i]: the words with
+-- their endings (what is compared with the names of slots, difficulties and the like)
 function A.searchWords(text)
-    local out = {}
-    for w in A.lower(text):gmatch("[^ \t\r\n]+") do
-        for _, e in ipairs(ENDINGS) do
-            if #w - #e >= 6 and w:sub(-#e) == e then w = w:sub(1, -#e - 1) break end
-        end
-        out[#out + 1] = w
+    local out = {alt = {}, whole = {}}
+    for w in A.lower(A.fixTyped(text)):gmatch("[^ \t\r\n]+") do
+        local n, other = #out + 1, A.otherLayout(w)
+        out[n], out.whole[n] = stem(w), other or w
+        out.alt[n] = other and stem(other) or nil
     end
     return out[1] and out or nil
 end
 -- every search word is found in one of the texts
 function A.searchHit(words, a, b)
     a, b = A.lower(a), b and A.lower(b) or ""
-    for _, w in ipairs(words) do
-        if not a:find(w, 1, true) and not b:find(w, 1, true) then return false end
+    for i, w in ipairs(words) do
+        if not a:find(w, 1, true) and not b:find(w, 1, true) then
+            local other = words.alt and words.alt[i]
+            if not other or not (a:find(other, 1, true) or b:find(other, 1, true)) then return false end
+        end
     end
     return true
 end

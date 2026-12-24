@@ -315,14 +315,14 @@ local function isBuff(spell)
     end
     return buffSpell[spell]
 end
--- The race's passives (Racials.lua: on Sirus the chosen option of the zodiac sign) count
+-- The race's passives (Racials.lua: on Sirus the active one of the zodiac sign) count
 -- like talents that are always there, on both sides of a plan: they do not change by
 -- themselves, but a percent of theirs is worth more with more gear, and one bound to a
 -- weapon follows the plan's weapon. True when the racial changes the numbers.
 function stats.racialCounts(e)
     return e and not isBuff(e.spell) and (e.fx ~= nil or RACIAL_SCRIPTED[e.spell] ~= nil) or false
 end
--- pick: the options a set picked of the racial choices; live: the character as it is
+-- pick: the allied race's gift a set is counted with; live: the character as it is
 local function addRacials(T, weapons, form, pick, live)
     local list = A.racials and A.racials.effective and A.racials.effective(pick, live)
     if not list then return end
@@ -545,7 +545,8 @@ local function derive1(res, base, L, B, tal, sheet)
             if (L.spBy[s] or 0) == L.spDmg and not spSchool then spSchool = s end
         end
     end
-    d.spHeal = L.spHeal + (dg("sp") + db("sp") + TP.sp - TL.sp + TP.heal - TL.heal + ofStat(TP, TL, "healOf")
+    -- (a passive's damage aura, T.sp, does not heal: spell power comes as two auras, 13 and 135)
+    d.spHeal = L.spHeal + (dg("sp") + db("sp") + TP.heal - TL.heal + ofStat(TP, TL, "healOf")
         + (TP.healOfAp * d.ap - TL.healOfAp * L.ap) / 100) * spK * (1 + TP.healPct / 100)
     both("spDmg", spLow, spBest)
     both("sp", max(spLow, d.spHeal), max(spBest, d.spHeal))
@@ -712,7 +713,7 @@ local function derive1(res, base, L, B, tal, sheet)
     for _, k in ipairs({"crit", "hit", "haste", "exp", "arp", "def", "dodge", "parry", "block", "resil", "spen", "fap"}) do
         d["r_" .. k] = rating(k, res, sel, TP, spiSel)
     end
-    d.ilvl = res.ilvl or 0
+    d.ilvl, d.ilvlAll = res.ilvl or 0, res.ilvlAll
     d._sheet = sheet
     return d
 end

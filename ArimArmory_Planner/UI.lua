@@ -28,7 +28,7 @@ local SAVE_W, HEAD_ICON = 88, 22
 local SET_W = 8 + SAVE_W + 5 * (4 + HEAD_ICON)
 -- the folded bar has no delete button: one icon less
 local SET_W_FOLDED = SET_W - (4 + HEAD_ICON)
-local ICONS_W = 8 + 3 * 20 + 2 * 6 + 10      -- a gap, then fold, settings and close at the edge
+local ICONS_W = 8 + 4 * 20 + 3 * 6 + 10      -- a gap, then the search, fold, settings and close at the edge
 local MINI_W = 84                            -- "ilvl 264.5" on the folded bar
 local MIN_W = PICK_X + PICK_MIN + SET_W + ICONS_W
 local FOLDED_W = PICK_X + PICK_MIN_FOLDED + SET_W_FOLDED + ICONS_W + MINI_W
@@ -165,11 +165,36 @@ function A.unsaved(light)
     if light then return p.edited and true or false end
     return true
 end
+-- Saves a plan: into its own set, or as a new one under a name asked for; then after().
+function A.keepPlan(p, after)
+    local function done(s)
+        p.dirty, p.edited = false, nil
+        A.savePlan(); A.refresh()
+        A.print("Набор «" .. s.name .. "» сохранен.")
+        if after then after() end
+    end
+    if p.presetId and presets.get(p.presetId) then
+        presets.update(p.presetId, p)
+        done(presets.get(p.presetId))
+        return
+    end
+    A.askText("Название набора", p.presetId and (p.name .. " 2") or p.name, function(name)
+        local s = presets.create(p, A.fixTyped(name))
+        p.presetId, p.name, p.source = s.id, s.name, "preset"
+        -- from now on the set has its own buffs and professions (a copy of what it was saved with)
+        p.buffs = A.buffs.copyCfg(s.buffs)
+        done(s)
+    end)
+end
 -- Everything that puts another plan on screen goes through here: fn runs at once, or
--- after the question when the plan would take unsaved work with it.
+-- after the question when the plan would take unsaved work with it: "Да" saves it and goes
+-- on, "Нет" goes on without, the cross and Esc leave everything as it is.
 function A.guard(fn, light)
     if not A.unsaved(light) then fn() return end
-    A.confirm("«" .. S.plan.name .. "» не сохранен: изменения пропадут.", fn, "Не сохранять", "Отмена")
+    local p = S.plan
+    local saved = p.presetId and presets.get(p.presetId)
+    A.confirm((saved and "Сохранить изменения в наборе «" or "Сохранить набор «") .. p.name .. "»?",
+        function() A.keepPlan(p, fn) end, "Да", "Нет", fn)
 end
 
 -- what: what replaces the plan, for the undo line ("смена набора" when not given)
@@ -304,11 +329,14 @@ local function recompute()
     -- when it is a set saved with them, else the plan's buffs on the character as it is
     S.buffs = A.buffs.state(nil, {foreign = p.foreign and p.gear})
     local base = gear.compute(eq)
+    gear.matchLevel(base)
+    gear.ownLevel(base)
     -- the worn gear shown as it is: its sums are the worn ones, unless the set is counted
     -- with other professions or another racial choice than the character's
     local cfg = S.buffs.cfg or {}
     local worn = p.source == "equipped" and not p.dirty and cfg.prof == nil and cfg.racial == nil and cfg.alchemy == nil
     local res = worn and base or gear.compute(p.gear, S.buffs.profs)
+    if not p.foreign then gear.ownLevel(res) end
     local cmpGear, cmpTalents, cmpName, cmpSet = eq, S.liveTalents, "Надето сейчас", nil
     if S.compare ~= "equipped" then
         local s = presets.get(S.compare)
@@ -327,6 +355,7 @@ local function recompute()
         S.cmpBuffs = A.buffs.state(nil, {real = true})
     end
     local cmp = (cmpGear == eq) and base or gear.compute(cmpGear, S.cmpBuffs.profs)
+    if not (cmpSet and cmpSet.foreign) then gear.ownLevel(cmp) end
     local live = stats.live()
     S.base, S.res, S.cmpRes, S.cmpGear, S.cmpTalents, S.cmpName = base, res, cmp, cmpGear, cmpTalents, cmpName
     S.live = live
@@ -1139,7 +1168,7 @@ A.presetOptions = presetOptions
 
 local function saveAs()
     A.askText("Название набора", S.plan.presetId and (S.plan.name .. " 2") or S.plan.name, function(name)
-        local s = presets.create(S.plan, name)
+        local s = presets.create(S.plan, A.fixTyped(name))
         S.plan.presetId, S.plan.name, S.plan.source, S.plan.dirty = s.id, s.name, "preset", false
         S.plan.edited = nil
         -- from now on the set has its own buffs and professions (a copy of what it was saved with)
@@ -1151,16 +1180,7 @@ end
 A.saveAs = saveAs
 
 local function save()
-    local p = S.plan
-    if p.presetId and presets.get(p.presetId) then
-        presets.update(p.presetId, p)
-        p.dirty = false
-        p.edited = nil
-        A.savePlan(); A.refresh()
-        A.print("Набор «" .. p.name .. "» сохранен.")
-    else
-        saveAs()
-    end
+    A.keepPlan(S.plan)
 end
 
 local function loadPreset(key)
@@ -1190,8 +1210,7 @@ local function pickPreset(key)
     local p = S.plan
     if p.presetId ~= nil and p.presetId == key then
         if not p.dirty then return end
-        A.confirm("Вернуть сохраненный «" .. p.name .. "»? Несохраненные изменения пропадут.", function() loadPreset(key) end,
-            "Вернуть", "Отмена")
+        A.confirm("Вернуть набор «" .. p.name .. "» к сохраненному виду? Изменения после сохранения пропадут.", function() loadPreset(key) end)
         return
     end
     if key == "equipped" and p.source == "equipped" and not p.dirty then return end
@@ -1538,11 +1557,11 @@ local function deleteCurrent()
             presets.delete(p.presetId)
             if S.compare == p.presetId then S.compare = "equipped" end
             A.setPlan(planFromEquipped())
-        end, "Удалить")
+        end)
     else
         A.confirm("Удалить несохраненный «" .. p.name .. "»?", function()
             if S.plan == p then A.setPlan(planFromEquipped()) end
-        end, "Удалить")
+        end)
     end
 end
 
@@ -1571,7 +1590,7 @@ local function planMenu(owner)
         elseif key == "saveas" then saveAs()
         elseif key == "rename" then
             A.askText("Новое название", p.name, function(name)
-                local s = presets.rename(p.presetId, name)
+                local s = presets.rename(p.presetId, A.fixTyped(name))
                 if s then p.name = s.name; A.savePlan(); A.refresh() end
             end)
         elseif key == "dup" then
@@ -2103,6 +2122,10 @@ local function build()
     header.fold = ui.iconButton(f, "fold", 20, function() A.setCollapsed(not S.collapsed) end)
     header.fold:SetPoint("RIGHT", header.gear, "LEFT", -6, 0)
     ui.tip(header.fold, "Свернуть", "Свернуть окно в плашку или развернуть обратно.")
+    header.find = ui.iconButton(f, "search", 20, function() A.toggleFind() end)
+    header.find:SetPoint("RIGHT", header.fold, "LEFT", -6, 0)
+    ui.tip(header.find, "Найти вещь", "Поиск по всем вещам сразу: название, босс, рейд, сложность, слот, тир, уровень или характеристика. "
+        .. "Щелчок по найденной вещи надевает ее в нужный слот.")
 
     header.split = ui.solid(f, "ARTWORK")
     header.pages = {}
@@ -2199,6 +2222,13 @@ function A.onAnyChange() slowRefresh() end
 function A.onBagChange() if S.side == "compare" then slowRefresh() end end
 
 A.listen("ITEMS_LOADED", function() if A.window and A.window:IsShown() then A.refresh() end end)
+-- the server's item level comes a moment after the gear changes
+do
+    local level = CreateFrame("Frame")
+    if level.RegisterCustomEvent and pcall(level.RegisterCustomEvent, level, "PLAYER_AVG_ITEM_LEVEL_READY") then
+        level:SetScript("OnEvent", function() if A.window and A.window:IsShown() then slowRefresh() end end)
+    end
+end
 A.listen("TALENTS_CHANGED", function() if A.window and A.window:IsShown() then A.refresh() end end)
 A.listen("PRESETS_CHANGED", function() if A.window and A.window:IsShown() then A.refresh() end end)
 A.listen("BUFFS_CHANGED", function() if A.window and A.window:IsShown() then A.refresh() end end)
@@ -2332,7 +2362,14 @@ function A.askText(title, default, onAccept, opts)
             if fn then fn(text) end
         end, true)
         dlg.ok:SetWidth(110); dlg.ok:SetHeight(22)
-        dlg.cancel = ui.button(dlg, "Отмена", function() dlg:Hide() end)
+        dlg.cancel = ui.button(dlg, "Отмена", function()
+            local fn = dlg.no
+            dlg:Hide()
+            if fn then fn() end
+        end)
+        dlg.close = ui.iconButton(dlg, "close", 16, function() dlg:Hide() end)
+        dlg.close:SetPoint("TOPRIGHT", dlg, "TOPRIGHT", -8, -8)
+        ui.tip(dlg.close, "Закрыть", "Ничего не менять и остаться в этом наборе.")
         dlg.cancel:SetWidth(90); dlg.cancel:SetHeight(22)
         dlg:SetScript("OnHide", function() dlg.edit:ClearFocus(); dlg.edit:Show() end)
     end
@@ -2340,7 +2377,8 @@ function A.askText(title, default, onAccept, opts)
     dlg.edit:SetBackdropColor(A.rgb(t.c.edit)); dlg.edit:SetBackdropBorderColor(A.rgb(t.c.line))
     dlg.edit:SetTextColor(A.rgb(t.c.ink))
     dlg.title:SetText(title)
-    dlg.fn = onAccept
+    dlg.fn, dlg.no = onAccept, nil
+    dlg.close:Hide()
     dlg.readonly = opts.readonly
     dlg.value = default or ""
     dlg.edit:SetText(default or "")
@@ -2363,14 +2401,16 @@ function A.askText(title, default, onAccept, opts)
 end
 
 -- A question with two answers: a short line, the action on the left (yes: its caption,
--- "Да" by default), "Нет" on the right; Enter answers yes, Esc no.
-function A.confirm(text, onYes, yes, no)
+-- "Да" by default), "Нет" on the right. onNo: what "Нет" does when it is an action too; the
+-- box has a cross then, which (as Esc) does nothing.
+function A.confirm(text, onYes, yes, no, onNo)
     A.askText(text, "", nil, {button = yes or "Да", cancel = no or "Нет"})
     dlg.edit:Hide()
-    dlg.fn = function() onYes() end
+    dlg.fn, dlg.no = function() onYes() end, onNo
+    ui.show(dlg.close, onNo ~= nil)
     -- a narrow box: the line in the middle, the two buttons under it
     dlg:SetWidth(340)
-    dlg.title:SetWidth(312); dlg.title:SetJustifyH("CENTER")
+    dlg.title:SetWidth(onNo and 276 or 312); dlg.title:SetJustifyH("CENTER")
     dlg.title:ClearAllPoints(); dlg.title:SetPoint("TOP", dlg, "TOP", 0, -16)
     local h = dlg.title:GetStringHeight() or 14
     dlg:SetHeight(floor(16 + max(14, h) + 16 + 22 + 12))
@@ -2444,8 +2484,10 @@ function A.debugDump(only)
         for _, e in ipairs((A.racials and A.racials.list()) or {}) do
             out(("racial %d %s choice=%s active=%s fx=%s"):format(e.spell, tostring(e.name), tostring(e.choice), tostring(e.active), tostring(e.fx ~= nil)))
         end
-        for _, g in ipairs((A.racials and A.racials.choices()) or {}) do
-            out(("choice %d %s own=%s actual=%s pick=%s"):format(g.flyout, g.title, tostring(g.own), tostring(g.actual), tostring(A.buffs.racialPick(g.flyout))))
+        if A.racials then
+            local a = A.racials.allied()
+            local set, mine = A.buffs.gift()
+            out(("allied own=%s actual=%s guess=%s set=%s mine=%s"):format(tostring(a.own), tostring(a.actual), tostring(a.guess), tostring(set), tostring(mine)))
         end
         local ids = {}
         for i = 1, 255 do

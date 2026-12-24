@@ -448,7 +448,8 @@ function ui.check(parent, caption, onChange)
     return register(c, refresh)
 end
 
-function ui.edit(parent, width, digits, onCommit)
+-- hint: what an empty box says; onType(number or nil): called on every change by hand
+function ui.edit(parent, width, digits, onCommit, hint, onType)
     local e = CreateFrame("EditBox", nil, parent)
     e:SetWidth(width); e:SetHeight(20)
     e:SetFontObject(fonts.num)
@@ -460,6 +461,19 @@ function ui.edit(parent, width, digits, onCommit)
         if not t then return end
         plate(self, t, self.focus)
         self:SetTextColor(A.rgb(t.c.ink))
+        if self.hint then
+            self.hint:SetTextColor(A.rgb(t.c.dim))
+            ui.show(self.hint, not self.focus and (self:GetText() or "") == "")
+        end
+    end
+    if hint then
+        e.hint = ui.text(e, "small")
+        e.hint:SetPoint("CENTER", e, "CENTER", 0, 0)
+        e.hint:SetText(hint)
+        e:SetScript("OnTextChanged", function(self, user)
+            refresh(self)
+            if onType and self.focus and not self.committing then onType(tonumber(self:GetText())) end
+        end)
     end
     local function commit(self)
         if self.committing then return end
@@ -478,7 +492,13 @@ function ui.edit(parent, width, digits, onCommit)
         self.committing = nil
         self:ClearFocus()
     end)
-    function e:Set(v) self.saved = v; self:SetText(tostring(v)) end
+    function e:Set(v)
+        self.saved = v
+        self.committing = true
+        self:SetText(tostring(v or ""))
+        self.committing = nil
+        refresh(self)
+    end
     return register(e, refresh)
 end
 
@@ -701,7 +721,7 @@ function ui.search(parent, width, placeholder, onChange)
     e:SetScript("OnEditFocusLost", function(self) self.focus = nil; refresh(self) end)
     e:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
     e:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    e:SetScript("OnTextChanged", function(self) refresh(self); onChange(self:GetText() or "") end)
+    e:SetScript("OnTextChanged", function(self) refresh(self); onChange(A.fixTyped(self:GetText())) end)
     return register(e, refresh)
 end
 
@@ -997,9 +1017,10 @@ function ui.listPicker(parent, width, getOptions, onPick, cfg)
         local t = A.theme
         view = {}
         local q = query ~= "" and A.lower(query) or nil
+        local other = q and A.otherLayout(q)
         for _, e in ipairs(opts) do
-            if not q then view[#view + 1] = e
-            elseif not e.header and A.lower(e.label):find(q, 1, true) then view[#view + 1] = e end
+            local low = q and not e.header and A.lower(e.label)
+            if not q or (low and (low:find(q, 1, true) or (other and low:find(other, 1, true)))) then view[#view + 1] = e end
         end
         offset = math.max(0, math.min(offset, #view - ROWS))
         local shown = math.max(1, math.min(ROWS, #view))
@@ -1061,9 +1082,10 @@ end
 -- One shared popup for the whole addon (history list, chat channels and so on).
 --   ui.menu(owner, items, onPick, width)
 --   items: {key=, label=, right=, checked=bool, header=bool, disabled=bool, color="rrggbb", tip=}
+--   or a function that gives them: a list of ticks, which stays open and is asked again after a pick
 -- A second call for the same owner closes it. A click anywhere else, Esc, picking
 -- a line or hiding the owner closes it too. Rows are built on demand and reused.
-local menu, catcher, menuOwner
+local menu, catcher, menuOwner, fillMenu
 local MENU_ROW = 18
 function ui.closeMenu()
     if menu and menu:IsShown() then menu:Hide() end
@@ -1120,7 +1142,13 @@ local function menuRow(i)
         local e = self.entry
         if not e or e.header or e.disabled then return end
         PlaySound("igMainMenuOptionCheckBoxOn")
-        local pick = menu.onPick
+        local pick, again = menu.onPick, menu.again
+        if again then
+            -- a list of ticks: it stays and shows what the click changed
+            if pick then pick(e.key, e) end
+            if menu:IsShown() then fillMenu(again()) end
+            return
+        end
         ui.closeMenu()
         if pick then pick(e.key, e) end
     end)
@@ -1136,12 +1164,8 @@ local function menuRow(i)
     menu.rows[i] = row
     return row
 end
-function ui.menu(owner, items, onPick, width)
-    if not menu then buildMenu() end
-    if menu:IsShown() and menuOwner == owner then ui.closeMenu(); return end
-    ui.closeMenu()
-    width = width or 220
-    menu:SetWidth(width)
+fillMenu = function(items)
+    local width = menu:GetWidth()
     menu:SetHeight(#items * MENU_ROW + 6)
     for i, e in ipairs(items) do
         local row = menuRow(i)
@@ -1159,6 +1183,15 @@ function ui.menu(owner, items, onPick, width)
         row:Show()
     end
     for i = #items + 1, #menu.rows do menu.rows[i]:Hide(); menu.rows[i].entry = nil end
+    if A.theme then menu:paint(A.theme) end
+end
+function ui.menu(owner, items, onPick, width)
+    if not menu then buildMenu() end
+    if menu:IsShown() and menuOwner == owner then ui.closeMenu(); return end
+    ui.closeMenu()
+    menu.again = type(items) == "function" and items or nil
+    menu:SetWidth(width or 220)
+    fillMenu(menu.again and items() or items)
     menu.onPick = onPick
     menuOwner = owner
     -- below the owner, or above it when there is no room

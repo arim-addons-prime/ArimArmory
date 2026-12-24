@@ -439,6 +439,11 @@ local function statEntries()
                             .82, .86, .89, 1, 1, 1)
                     end
                     if not same then tip:AddDoubleLine("«" .. (cmpName or "") .. "»:", fmtNumber(row, c), .82, .86, .89, 1, 1, 1) end
+                    if key == "ilvl" and P.ilvlAll then
+                        tip:AddDoubleLine("Простое среднее 17 вещей:", A.num(P.ilvlAll, 1), .82, .86, .89, 1, 1, 1)
+                        tip:AddLine("В строке - число, которое показывает сама игра: сервер считает его по-своему и округляет до целого. "
+                            .. "Формула подобрана по нескольким персонажам, для ваших вещей она сверяется с окном персонажа.", .6, .6, .6, true)
+                    end
                     -- spell crit and power by school, and which of them the row shows
                     if key == "spellCrit" then
                         if P._critDiffer then
@@ -787,18 +792,29 @@ local function buffTip(self)
     GameTooltip:Show()
 end
 
--- Under the buffs: the professions of the set and the race's passives (on Sirus the
--- options of the character's zodiac sign, of which one is on, and the allied races' second
--- choice). Sections of icons like the buffs': a click switches a profession of the set or
--- picks the option the set is counted with (Buffs.lua: cfg.prof, cfg.racial).
+-- Under the buffs: the allied race's gift, the professions of the set and what the race gives
+-- by itself. Sections of icons like the buffs': a click switches a profession of the set or
+-- the gift it is counted with (Buffs.lua: cfg.prof, cfg.racial). The zodiac sign's passive is
+-- no choice of a set: the one on the character counts as it is.
 local extraHeads, extraIcons = {}, {}
 local function racialList()
     local ok, list = pcall(function() return A.racials and A.racials.list and A.racials.list() end)
     return (ok and type(list) == "table") and list or {}
 end
--- {{title, items = {{prof = profession} or {racial = entry, group = its choice or nil}}}, ...}
+local GIFT_NAME = {sp = "сила заклинаний", ap = "сила атаки", sta = "выносливость"}
+-- {{title, items = {{prof = profession} or {racial = entry}}}, ...}
 local function extraSections()
     local out = {}
+    local ok, gift = pcall(A.racials.allied)
+    if ok and gift.options[1] then
+        local kind = buffs.gift()
+        local sg = {title = "Союзная раса: выключена", items = {}}
+        for i, e in ipairs(gift.options) do
+            sg.items[i] = {racial = e}
+            if e.kind == kind then sg.title = "Союзная раса: " .. GIFT_NAME[kind] .. " +" .. e.value end
+        end
+        out[1] = sg
+    end
     local sec, on, unknown = {items = {}}, 0, 0
     for _, p in ipairs(buffs.PROFS) do
         sec.items[#sec.items + 1] = {prof = p}
@@ -806,26 +822,26 @@ local function extraSections()
         if v then on = on + 1 elseif v == nil then unknown = unknown + 1 end
     end
     sec.title = "Профессии набора (есть " .. on .. (unknown > 0 and (", под вопросом " .. unknown) or "") .. ")"
-    out[1] = sec
+    out[#out + 1] = sec
+    -- (one that changes no number here is not worth an icon)
     local always = {}
     for _, e in ipairs(racialList()) do
-        if not e.choice then always[#always + 1] = {racial = e} end
+        if not e.choice and stats.racialCounts(e) then always[#always + 1] = {racial = e} end
     end
     if #always > 0 then out[#out + 1] = {title = "Расовые", items = always} end
-    local ok, groups = pcall(function() return A.racials and A.racials.choices and A.racials.choices() end)
-    for _, g in ipairs((ok and type(groups) == "table") and groups or {}) do
-        local sg = {title = g.title .. (g.own and " (один на выбор)" or " (у персонажа нет: «а если бы»)"), items = {}}
-        for _, e in ipairs(g.options) do sg.items[#sg.items + 1] = {racial = e, group = g} end
-        out[#out + 1] = sg
-    end
     return out
 end
--- the option of a choice the set is counted with, and the one on the character
+-- is the set counted with this gift, is it seen on the character, is it set by hand (true),
+-- switched off by hand (false) or neither (nil)
 local function racialState(it)
-    local g, e = it.group, it.racial
-    if not g then return true, true, nil end
-    local pick = buffs.racialPick(g.flyout)
-    return (pick or g.actual) == e.spell, g.actual == e.spell, pick
+    local e = it.racial
+    if not e.kind then return true, true, nil end
+    local a, kind, mine = A.racials.allied(), buffs.gift()
+    local hand
+    if buffs.cfg().racial then
+        if kind == e.kind then hand = true elseif not kind and mine == e.kind then hand = false end
+    end
+    return kind == e.kind, a.actual == e.kind, hand
 end
 local function extraTip(self)
     local it = self.item
@@ -861,36 +877,28 @@ local function extraTip(self)
                 .. (on and "исчезла" or "есть") .. "; у каждого сохраненного набора профессии свои.", .6, .6, .6, true)
         end
     else
-        local e, g = it.racial, it.group
+        local e = it.racial
         -- the game's own words for the spell; a client that cannot link it gets the name
         if not pcall(GameTooltip.SetHyperlink, GameTooltip, "spell:" .. e.spell) or GameTooltip:NumLines() == 0 then
             GameTooltip:SetText(e.name or ("#" .. e.spell))
         end
         GameTooltip:AddLine(" ")
-        if not g then
-            GameTooltip:AddLine("Расовая способность: действует всегда.", .25, 1, .25, true)
+        if not e.kind then
+            GameTooltip:AddLine("Расовая способность: действует всегда и участвует в расчете.", .25, 1, .25, true)
         else
-            local on, actual, pick = racialState(it)
-            if actual then GameTooltip:AddLine("Сейчас на персонаже.", .25, 1, .25, true) end
-            if on and not actual then GameTooltip:AddLine("Выбрано для этого набора.", 1, .82, 0, true) end
-            if not on then GameTooltip:AddLine("Не выбрано.", .6, .6, .6, true) end
-            if g.own and not g.actual then
-                GameTooltip:AddLine("Игра не показала, какой навык выбран у персонажа: отмеченный здесь считается текущим "
-                    .. "(цифры от этого не меняются, только проценты навыка).", 1, .8, .3, true)
-            elseif not g.own then
-                GameTooltip:AddLine("У персонажа этого выбора нет: набор считается так, будто он есть.", 1, .8, .3, true)
+            local a = A.racials.allied()
+            local on, actual = racialState(it)
+            GameTooltip:AddLine("Союзная раса: +" .. e.value .. " (" .. GIFT_NAME[e.kind] .. "). Из трех прибавок действует одна.", .25, 1, .25, true)
+            if actual then GameTooltip:AddLine("Сейчас на персонаже.", .4, .8, 1, true) end
+            if on then GameTooltip:AddLine("Набор считается с ней.", .4, .8, 1, true) end
+            if not a.own then
+                GameTooltip:AddLine("Ваша раса не союзная: можно посмотреть, что было бы с этой прибавкой.", 1, .8, .3, true)
+            elseif not a.actual then
+                GameTooltip:AddLine("Игра не показала, какую прибавку вы выбрали. Отметьте свою: цифры от этого не изменятся, "
+                    .. "она уже есть в характеристиках персонажа.", 1, .8, .3, true)
             end
-        end
-        if stats.racialCounts(e) then
-            GameTooltip:AddLine("Участвует в расчете набора.", .4, .8, 1, true)
-        else
-            GameTooltip:AddLine("На числа окна персонажа не влияет (срабатывание, урон, цены и т.п.) - в расчете не участвует.", .6, .6, .6, true)
-        end
-        if g then
-            local on, actual, pick = racialState(it)
-            GameTooltip:AddLine((pick == e.spell or (on and g.own and not g.actual)) and "Щелчок - вернуть как на персонаже."
-                or (on and "Щелчок по другому значку - посчитать набор с ним.")
-                or "Щелчок - посчитать набор с этим навыком; у каждого сохраненного набора выбор свой.", .6, .6, .6, true)
+            GameTooltip:AddLine((on and "Щелчок - выключить." or "Щелчок - посчитать набор с этой прибавкой.")
+                .. " У каждого сохраненного набора выбор свой.", .6, .6, .6, true)
         end
     end
     GameTooltip:Show()
@@ -909,12 +917,13 @@ local function extraClick(self)
         else
             buffs.setProf(skill, not buffs.hasProf(skill))
         end
-    elseif it.group then
-        local g, e = it.group, it.racial
-        local pick = buffs.racialPick(g.flyout)
-        -- the picked one again, or the one on the character: back to the character's own
-        if pick == e.spell or g.actual == e.spell then buffs.setRacial(g.flyout, nil)
-        else buffs.setRacial(g.flyout, e.spell) end
+    elseif it.racial.kind then
+        local a, kind = A.racials.allied(), it.racial.kind
+        -- the one in effect: off; the character's own: back to it as it is
+        if racialState(it) then
+            if a.own then buffs.setGift(false) else buffs.setGift(nil) end
+        elseif a.actual == kind then buffs.setGift(nil)
+        else buffs.setGift(kind) end
     else
         return
     end
@@ -955,6 +964,8 @@ end
 local function paintExtras()
     local t = A.theme
     for _, h in ipairs(extraHeads) do h:SetTextColor(A.rgb(t.c.accent)) end
+    -- the captions say what is on
+    for i, sec in ipairs(extraSections()) do if extraHeads[i] then extraHeads[i]:SetText(sec.title) end end
     for _, btn in ipairs(extraIcons) do
         local it = btn.item
         if it and btn:IsShown() then
@@ -971,9 +982,9 @@ local function paintExtras()
                 edge = (over == true and t.c.accent) or (over == false and "ff3b2b") or (on and t.c.gold) or "202020"
             else
                 local e = it.racial
-                local inEffect, actual, pick = racialState(it)
-                icon, on, dot = e.icon, inEffect, actual and it.group ~= nil
-                edge = (pick == e.spell and t.c.accent) or (on and t.c.gold) or "202020"
+                local inEffect, actual, hand = racialState(it)
+                icon, on, dot = e.icon, inEffect, actual and e.kind ~= nil
+                edge = (hand and t.c.accent) or (hand == false and "ff3b2b") or (on and t.c.gold) or "202020"
             end
             btn.tex:SetTexture(icon or "Interface\\Icons\\INV_Misc_QuestionMark")
             btn.tex:SetDesaturated(not on)

@@ -106,6 +106,8 @@ function compare.capture(force)
     if old and old.sig == sig and old.v == SNAP_VERSION and not force then return false end
     local base = gear.compute(gear.equipped())
     if base.missing > 0 then return false end
+    gear.matchLevel(base)
+    gear.ownLevel(base)
     local L = stats.live()
     local tal = talents.capture()
     -- always in the character window's way; the full mode's values go beside them
@@ -126,7 +128,7 @@ function compare.forget(key)
     A.confirm("Забыть снимок «" .. c.name .. "»?", function()
         A.db.chars[key] = nil
         A.refresh()
-    end, "Забыть")
+    end)
 end
 
 -- With the window open the data is loaded anyway: a snapshot a few seconds after the
@@ -308,7 +310,7 @@ local function profKey(profs)
     table.sort(off)
     return table.concat(off, ",")
 end
-local function resOf(g, profs)
+local function resOf(g, profs, foreign)
     if g == S.plan.gear then return S.res end
     if g == S.equipped then return S.base end
     local key = profKey(profs)
@@ -318,6 +320,7 @@ local function resOf(g, profs)
         r.profKey = key
         if r.missing == 0 then resCache[g] = r end
     end
+    if not foreign then gear.ownLevel(r) end
     return r
 end
 A.listen("UNLOAD", function()
@@ -344,7 +347,7 @@ local function values(src, bareMode)
         d = S.dPlan
     else
         local B = buffsOf(src)
-        src.res = src.res or resOf(src.gear, B.profs)
+        src.res = src.res or resOf(src.gear, B.profs, src.foreign)
         d = stats.derive(src.res, S.base, S.live, bareMode and bare(B) or B, {plan = src.tal, live = S.liveTalents})
     end
     return {s = pack(d, S.live.usesMana), missing = src.res.missing}

@@ -204,7 +204,23 @@ function items.loaded(id)
     return GetItemInfo(id) ~= nil
 end
 
+-- Two kinds of asking: for the window (a worn item, a gem, a pick: ITEMS_LOADED, the whole
+-- window counts anew) and for a list only (the stats of a filter, the classes of the rows on
+-- screen: LIST_LOADED, the picker alone, at most once in LIST_PAUSE). The second kind comes by
+-- the hundred, and a window counted anew with every handful was the stutter of a list just opened.
 local notify = A.debounce(0.25, function() A.fire("ITEMS_LOADED") end)
+local LIST_PAUSE = 0.6
+local listSoon
+local function notifyList()
+    if not listSoon then listSoon = A.after(LIST_PAUSE, function() listSoon = nil; A.fire("LIST_LOADED") end) end
+end
+local quiet = {}                 -- [id] = true: asked for by a list only
+local asked = 0                  -- how many were asked for since nothing was on its way
+local function came(id)
+    local forList = quiet[id]
+    pending[id], quiet[id] = nil, nil
+    if forList then notifyList() else notify() end
+end
 
 local scan = CreateFrame("GameTooltip", "ArimArmoryScanTip", UIParent, "GameTooltipTemplate")
 scan:SetOwner(UIParent, "ANCHOR_NONE")
@@ -215,12 +231,10 @@ local function startPoll()
     poll = A.every(0.5, function(now)
         for id, at in pairs(pending) do
             if items.loaded(id) then
-                pending[id] = nil
-                notify()
+                came(id)
             elseif now - at > 20 then
-                pending[id] = nil
                 failed[id] = GetTime()
-                notify()
+                came(id)
             end
         end
         pump()
@@ -230,11 +244,7 @@ end
 
 -- true when the data is already there; otherwise asks the server and fires
 -- ITEMS_LOADED when it arrives
-function items.request(id)
-    id = tonumber(id)
-    if not id or id <= 0 then return true end
-    if items.loaded(id) then return true end
-    if hasFailed(id) or pending[id] then return false end
+local function send(id)
     pending[id] = GetTime()
     if RequestLoadItemDataByID then
         pcall(RequestLoadItemDataByID, id)
@@ -243,6 +253,18 @@ function items.request(id)
         scan:SetHyperlink("item:" .. id)
     end
     startPoll()
+end
+-- forList: only a list needs it (LIST_LOADED)
+function items.request(id, forList)
+    id = tonumber(id)
+    if not id or id <= 0 then return true end
+    if items.loaded(id) then return true end
+    if hasFailed(id) then return false end
+    if not forList then quiet[id] = nil end
+    if pending[id] then return false end
+    if forList then quiet[id] = true end
+    if not queued[id] then asked = asked + 1 end
+    send(id)
     return false
 end
 -- the next ones of the queue go out on the next frame, not from inside the answer: the
@@ -250,9 +272,8 @@ end
 local pumpSoon
 A.on("ITEM_DATA_LOAD_RESULT", function(_, id, ok)
     if not pending[id] then return end
-    pending[id] = nil
     if not ok then failed[id] = GetTime() end
-    notify()
+    came(id)
     if not pumpSoon then pumpSoon = A.after(0, function() pumpSoon = nil; pump() end) end
 end)
 
@@ -267,6 +288,14 @@ function items.pendingCount()
     for _ in pairs(pending) do n = n + 1 end
     return n
 end
+-- how many of the items asked for are here, of how many; nil when nothing is on its way
+function items.loadState()
+    local left = items.pendingCount()
+    for i = qHead, qTail do if not pending[queue[i]] then left = left + 1 end end
+    if left == 0 then asked = 0 return nil end
+    asked = max(asked, left)
+    return asked - left, asked
+end
 
 -- the queue goes out while fewer than BULK requests wait for the server
 pump = function()
@@ -277,16 +306,21 @@ pump = function()
         queue[qHead] = nil
         qHead = qHead + 1
         queued[id] = nil
-        if not items.request(id) and pending[id] then n = n + 1 end
+        if not pending[id] and not hasFailed(id) and not items.loaded(id) then
+            quiet[id] = true
+            send(id)
+            if pending[id] then n = n + 1 end
+        end
     end
     if qHead > qTail then queue, qHead, qTail = {}, 1, 0 end
 end
--- ask for an item in its turn (true: the data is there already)
+-- ask for an item in its turn, for a list (true: the data is there already)
 function items.requestLater(id)
     id = tonumber(id)
     if not id or id <= 0 or items.loaded(id) then return true end
     if hasFailed(id) or pending[id] or queued[id] then return false end
     queued[id] = true
+    asked = asked + 1
     qTail = qTail + 1
     queue[qTail] = id
     pump()
@@ -407,7 +441,7 @@ local NO_STATS = {_sockets = {}}
 -- An item just loaded may give no stats for a moment (GetItemStats answers nil): that is
 -- "still loading", asked again shortly. Only an item that gives none after a while has none.
 local noStatsAt = {}
-local askAgain = A.debounce(1.5, function() A.fire("ITEMS_LOADED") end)
+local askAgain = A.debounce(1.5, function() A.fire("LIST_LOADED") end)
 function items.statsOf(id)
     if not id then return nil, true end
     if not items.loaded(id) then
@@ -1032,8 +1066,11 @@ end
 -- the game lets no other class put them on; crafted sets and the ring or trinket ones name
 -- none. No client table holds it: ItemsCache has no such field, and D.sets lists only some
 -- versions of the sets (of 579 plate helms in a list 60 are in it - no Sanctified T10, no
--- faction T9 copy, no Furious or Relentless PvP piece). So each item's own line is read
--- once its data is in (asked for in its turn) and kept for the session.
+-- faction T9 copy, no Furious or Relentless PvP piece). So it is told, in this order, by the
+-- tier (items.tierOf), by the name and the slot (every version of a piece is named alike, of
+-- the PvP sets only the season's word differs: D.itemClass and what this account has read),
+-- and by the item's own line, once its data is in. The server is asked for that only for the
+-- rows on screen (items.learnClasses): to ask for a whole slot meant hundreds of answers.
 local CLASS_WORDS = {
     WARRIOR = {"Воин", "Warrior"}, PALADIN = {"Паладин", "Paladin"}, HUNTER = {"Охотник", "Охотница", "Hunter"},
     ROGUE = {"Разбойник", "Разбойница", "Rogue"}, PRIEST = {"Жрец", "Жрица", "Priest"},
@@ -1084,6 +1121,49 @@ local function readClasses(id)
     end
     return ""
 end
+-- "name#type" -> classes: what the client had read when the addon was made, and what this
+-- account has read since (kept: only the pieces of some class, A.db.setClass)
+local classNames
+local freeNames = {}                 -- read in this session: for every class
+local function classKey(id)
+    local c = IC and IC[id]
+    local name, inv
+    if c then name, inv = c[NAME_FIELD], c[9]
+    else
+        local n, _, _, _, _, i = items.info(id)
+        name, inv = n, i
+    end
+    if name and name ~= "" and inv then return name .. "#" .. inv end
+end
+local function namedClasses(id)
+    local key = classKey(id)
+    if not key then return nil end
+    local who = A.db and A.db.setClass[key]
+    if who then return who end
+    if freeNames[key] then return "" end
+    if not classNames then
+        classNames = {}
+        for classes, list in pairs(D.itemClass or {}) do
+            for k in list:gmatch("[^|]+") do classNames[k] = classes == "-" and "" or classes end
+        end
+    end
+    who = classNames[key]
+    if who == nil and key:find("гладиатор", 1, true) then
+        local head, tail = key:match("^(.-)[^ ]+ (гладиатор.*)$")
+        if head then who = classNames[head .. "* " .. tail] end
+    end
+    return who
+end
+local function learn(id)
+    local who = readClasses(id)
+    itemClasses[id] = who
+    local key = classKey(id)
+    if key and not who:find("?", 1, true) then
+        if who == "" then freeNames[key] = true
+        elseif A.db and namedClasses(id) ~= who then A.db.setClass[key] = who end
+    end
+    return who
+end
 ---------------------------------------------------------------- the tier sets
 -- D.tiers (generated from the client's tables): players say "Т4.3" for the third step of the
 -- fourth tier, but neither the item's name nor its level says so (T5.1 and T10.3 are both 277).
@@ -1115,9 +1195,11 @@ end
 local TIER_WORD = {["т"] = true, ["тир"] = true, ["тира"] = true, ["t"] = true, ["tier"] = true}
 function items.tierQuery(text)
     local t, found, rest, words = tierData(), nil, {}, {}
-    for w in A.lower(text or ""):gmatch("[^ \t\r\n]+") do words[#words + 1] = w end
+    for w in A.lower(A.fixTyped(text)):gmatch("[^ \t\r\n]+") do words[#words + 1] = w end
+    -- "n4/3" is "т4.3" typed with the Latin layout on
+    local function tierWord(w) return TIER_WORD[w] or TIER_WORD[A.otherLayout(w) or ""] end
     local function name(v, bare)
-        v = v:gsub(",", "."):gsub("%.+$", "")
+        v = v:gsub("[,/%?]", "."):gsub("%.+$", "")
         if t.step[v] and not (bare and not v:find(".", 1, true)) then
             found = found or {}
             found[v] = true
@@ -1134,28 +1216,61 @@ function items.tierQuery(text)
     local i = 1
     while i <= #words do
         local w = words[i]
-        local head, num = w:match("^([^0-9]*)(%d+[%.,]?%d*[%.,]*)$")
-        if num and (head == "" and name(num, true) or TIER_WORD[head] and name(num)) then i = i + 1
-        elseif TIER_WORD[w] and words[i + 1] and words[i + 1]:find("^%d+[%.,]?%d*[%.,]*$") and name(words[i + 1]) then i = i + 2
+        local head, num = w:match("^([^0-9]*)(%d+[%.,/%?]?%d*[%.,/%?]*)$")
+        if num and (head == "" and name(num, true) or tierWord(head) and name(num)) then i = i + 1
+        elseif tierWord(w) and words[i + 1] and words[i + 1]:find("^%d+[%.,/%?]?%d*[%.,/%?]*$") and name(words[i + 1]) then i = i + 2
         else rest[#rest + 1] = w; i = i + 1 end
     end
     if not found then return nil, text end
     return found, table.concat(rest, " ")
 end
--- Whom the item is for: "PALADIN ..." (some classes), "" (any class), nil while its data
--- is not in: it is asked for in its turn unless noAsk (second value true: it never comes,
--- the server does not know it).
+-- Whom the item is for: "PALADIN ..." (some classes), "" (any class), nil while that is not
+-- known: its tooltip is read then, or its data asked for in its turn, unless noAsk (second
+-- value true: it never comes, the server does not know it).
 function items.classesOf(id, noAsk)
     local who = itemClasses[id]
     if who then return who end
-    if items.loaded(id) then
-        who = readClasses(id)
-        itemClasses[id] = who
-        return who
-    end
+    who = namedClasses(id)
+    if who then itemClasses[id] = who return who end
     if hasFailed(id) then return nil, true end
-    if not noAsk then items.requestLater(id) end
+    if noAsk then return nil, false end
+    if items.loaded(id) then return learn(id) end
+    items.requestLater(id)
     return nil, false
+end
+-- The items of a list whose classes are not known (ask: {[id] = true}, emptied as they are
+-- read). Those on screen (shown: ids) are read or asked for at once; of the rest only the
+-- ones the client has already are read, a few in a frame. LIST_LOADED when one of them turns
+-- out to be another class's: it leaves the list.
+local reader
+function items.learnClasses(ask, shown)
+    if reader then reader:SetScript("OnUpdate", nil); reader = nil end
+    if not ask or not next(ask) then return end
+    local class, gone = A.class(), false
+    local function read(id)
+        ask[id] = nil
+        if items.classFits(id, class) == false then gone = true end
+    end
+    for _, id in ipairs(shown or {}) do
+        if ask[id] then
+            if items.loaded(id) then read(id)
+            elseif hasFailed(id) then ask[id] = nil
+            else items.requestLater(id) end
+        end
+    end
+    local key
+    reader = A.job(function()
+        for _ = 1, 10 do
+            local id = next(ask, key)
+            if not id then return true end
+            key = id
+            if items.loaded(id) then
+                -- the next key is taken from this one: it is cleared, not lost
+                read(id)
+                return false
+            end
+        end
+    end, 2, function() reader = nil; if gone then notifyList() end end)
 end
 -- may this class put the item on as far as the tooltip's classes go: true, false (it is
 -- for other classes only), nil while that is not known yet (second value: it never will be)
@@ -1783,6 +1898,7 @@ local function noteSource(id, enc, inst, diff, ilvl)
     end
 end
 
+local seenItems = 0
 local function invalidateIndex()
     revision, stamp = revision + 1, stamp + 1
     index, building, indexedTable = nil, false, nil
@@ -1792,6 +1908,11 @@ local function invalidateIndex()
     countItems, countGems, unmapped = 0, 0, 0
     loadedKinds, wornKind, kindLevel = nil, {}, nil
     realmVersion, gemCache, gemItemCache = {}, {}, {}
+end
+-- the part of the item table read so far, 0 to 1; nil when the lists are ready
+function items.indexState()
+    if index or not building then return nil end
+    return min(.99, seenItems / max(1, A.db and tonumber(A.db.indexSize) or 140000))
 end
 function items.buildIndex(callback)
     local db = rawget(_G, "ItemsCache")
@@ -1803,6 +1924,7 @@ function items.buildIndex(callback)
     indexedTable, IC = db, db
     local gen = revision
     local buckets, gems = {}, {}
+    seenItems = 0
     local bestOpen = 0               -- the best open journal loot: the cap when the realm list is missing
     local function add(inv, id)
         local b = buckets[inv]
@@ -1823,6 +1945,7 @@ function items.buildIndex(callback)
         items.gemList = gems
         items.bestOpenIlvl = bestOpen
         building = false
+        if A.db and seenItems > 0 then A.db.indexSize = seenItems end
         local list = onBuilt
         onBuilt = {}
         for _, fn in ipairs(list) do fn() end
@@ -1853,10 +1976,11 @@ function items.buildIndex(callback)
         local key
         A.job(function()
             if gen ~= revision then return true end
-            for _ = 1, 800 do
+            for _ = 1, 100 do
                 local id, c = next(db, key)
                 if id == nil then return true end
                 key = id
+                seenItems = seenItems + 1
                 if type(id) == "number" and id > 0 and type(c) == "table" then
                     consider(id, c[6], c[9], c[3], c[4], c[NAME_FIELD])
                 end
@@ -1918,11 +2042,159 @@ local function givesAll(st, want)
     return true
 end
 
+---------------------------------------------------------------- the words of a search
+-- A word finds an item by its name, by the boss, the raid or the dungeon it drops from, by
+-- the difficulty, the slot, the kind of armor or weapon, the item level or a stat it gives.
+-- Several words must all be found ("цлк 25 гер плащ").
+-- raids as players shorten them, beside their own first letters: word -> a part of the name,
+-- with "=" all of it
+local SHORT_RAID = {icc = "ледяной короны", ["икк"] = "ледяной короны", toc = "испытание крестоносца", togc = "испытание крестоносца",
+    ["ивк"] = "испытание крестоносца", bt = "черный храм", ["бт"] = "черный храм", ssc = "змеиное", ["ссц"] = "змеиное",
+    hyjal = "хиджал", ["бзх"] = "хиджал", ["хидж"] = "хиджал", kara = "каражан", uld = "ульдуар", ulduar = "ульдуар", naxx = "наксрамас",
+    ony = "ониксии", ["оня"] = "ониксии", rs = "рубиновое", ["халик"] = "рубиновое", ["вог"] = "аркавона", voa = "аркавона",
+    ["грул"] = "груула", za = "зул'аман", ["за"] = "зул'аман", os = "обсидиановое", eoe = "око вечности",
+    tk = "=око", ["тк"] = "=око", ["буря"] = "=око"}
+-- difficulty bits: 1 = 10 об., 2 = 25 об., 4 = 10 гер., 8 = 25 гер.
+local MODE_WORD = {["10"] = 5, ["25"] = 10, ["об"] = 3, ["об."] = 3, ["обыч"] = 3, ["нормал"] = 3, ["гер"] = 12, ["гер."] = 12, ["хм"] = 12, hm = 12,
+    ["героик"] = 12, heroic = 12}
+local MODE_START = {["обычн"] = 3, ["героич"] = 12}
+local KEY_WORD = set("ключ", "ключи", "ключа", "ключей", "м+", "m+", "мифик", "эпохальный", "эпохалка", "мплюс")
+-- the beginning of a word -> inventory types
+local SLOT_START = {{"голов", 1}, {"шлем", 1}, {"шея", 2}, {"шею", 2}, {"шеи", 2}, {"амулет", 2}, {"ожерел", 2}, {"плеч", 3}, {"наплеч", 3},
+    {"спин", 16}, {"плащ", 16}, {"груд", 5, 20}, {"нагруд", 5, 20}, {"запяст", 9}, {"наруч", 9}, {"кисти", 10}, {"перчат", 10}, {"пояс", 6},
+    {"ремен", 6}, {"ноги", 7}, {"штан", 7}, {"понож", 7}, {"ступн", 8}, {"сапог", 8}, {"ботин", 8}, {"обув", 8}, {"палец", 11}, {"пальц", 11},
+    {"кольц", 11}, {"аксессуар", 12}, {"тринк", 12}, {"триня", 12}, {"трини", 12}, {"щит", 14}, {"оруж", 13, 17, 21, 22, 15, 25, 26},
+    {"двуруч", 17}, {"одноруч", 13, 21, 22}, {"левая", 14, 22, 23}, {"реликв", 28}, {"либрам", 28}, {"манускрипт", 28}, {"идол", 28},
+    {"тотем", 28}, {"накидк", 19}, {"рубаш", 4}}
+-- the beginning of a word -> class of the item and its subclasses
+local KIND_START = {{"ткан", 4, 1}, {"кожа", 4, 2}, {"кожу", 4, 2}, {"кожан", 4, 2}, {"кольчу", 4, 3}, {"латы", 4, 4}, {"латн", 4, 4},
+    {"кинжал", 2, 15}, {"посох", 2, 10}, {"топор", 2, 0, 1}, {"булав", 2, 4, 5}, {"дробящ", 2, 4, 5}, {"молот", 2, 4, 5}, {"древков", 2, 6},
+    {"арбалет", 2, 18}, {"ружь", 2, 3}, {"жезл", 2, 19}, {"кистев", 2, 13}, {"метател", 2, 16}}
+local KIND_WORD = {["меч"] = {2, 7, 8}, ["мечи"] = {2, 7, 8}, ["меча"] = {2, 7, 8}, ["лук"] = {2, 2}, ["луки"] = {2, 2}}
+local STAT_WORD = {}
+for stat, list in pairs({haste = "скорость хаст хаста haste", crit = "крит crit критический", hit = "меткость хит hit", exp = "мастерство экспа exp",
+    arp = "рпб арп arp пробивание", resil = "устойчивость устой resil", sp = "спд сп spd sp", ap = "ап ap", str = "сила str", agi = "ловкость ловка agi",
+    sta = "выносливость стамина sta", int = "интеллект инта int", spi = "дух spi", mp5 = "мп5 mp5", def = "защита def", dodge = "уклонение dodge",
+    parry = "парирование parry", block = "блок block"}) do
+    for w in list:gmatch("[^ ]+") do STAT_WORD[w] = stat end
+end
+local function starts(w, list)
+    for _, e in ipairs(list) do if w:sub(1, #e[1]) == e[1] then return e end end
+end
+-- "264", "264+", "258-271", ">264", "<264" -> from, to
+local function levelWord(w)
+    local a, b = w:match("^(%d%d%d)%-(%d%d%d)$")
+    if a then a, b = tonumber(a), tonumber(b) return min(a, b), max(a, b) end
+    a = w:match("^(%d%d%d)%+$") or w:match("^>=?(%d%d%d)$")
+    if a then return tonumber(a), 999 end
+    a = w:match("^(%d%d%d)%-$") or w:match("^<=?(%d%d%d)$")
+    if a then return 0, tonumber(a) end
+    a = w:match("^(%d%d%d)$") and tonumber(w)
+    if a and a >= 150 and a < 400 then return a, a end
+end
+local function acronym(name)
+    local out = ""
+    for w in name:gmatch("[^ %-]+") do out = out .. (w:match("^[\208\209][\128-\191]") or "") end
+    return out
+end
+-- the words of A.searchWords -> what each may be found by
+local function compile(words)
+    if not words then return nil end
+    local out, skip = {}, nil
+    for i, w in ipairs(words) do
+        local forms = {words.whole[i]}
+        if words.alt[i] then forms[2] = w end
+        local c = {w, words.alt[i]}
+        if skip == i then c = nil end
+        for _, f in ipairs(c and forms or {}) do
+            local lo, hi = levelWord(f)
+            if lo then c.lo, c.hi = lo, hi end
+            local size, rest = f:match("^([12][05])(.*)$")
+            local mode = MODE_WORD[f] or (size and MODE_WORD[size] and MODE_WORD[rest] and band(MODE_WORD[size], MODE_WORD[rest]))
+            for head, m in pairs(MODE_START) do if f:sub(1, #head) == head then mode = m end end
+            c.mask = c.mask or mode
+            c.key = c.key or KEY_WORD[f]
+            -- "сила атаки", "сила заклинаний": two words of one stat
+            local nextWord = f == "сила" and words.whole[i + 1] or ""
+            if nextWord:sub(1, 8) == "атак" then c.stat, skip = "ap", i + 1
+            elseif nextWord:sub(1, 8) == "закл" then c.stat, skip = "sp", i + 1
+            else c.stat = c.stat or STAT_WORD[f] end
+            local s = starts(f, SLOT_START)
+            if s then c.inv = c.inv or {}; for k = 2, #s do c.inv[s[k]] = true end end
+            local kind = KIND_WORD[f]
+            local k = not kind and starts(f, KIND_START)
+            if k then kind = {k[2], k[3], k[4]} end
+            if kind then c.sub = c.sub or {}; for n = 2, #kind do c.sub[kind[1] * 100 + kind[n]] = true end end
+            -- raids, dungeons and bosses (three letters at least; the short names exactly)
+            local part, stem = SHORT_RAID[f], f == forms[1] and (words.alt[i] or w) or nil
+            if stem and #stem < 6 then stem = nil end
+            for id, info in pairs(items.instances) do
+                local name = A.lower(info.name)
+                local short = (part and (part == "=" .. name or name:find(part, 1, true))) or (#f >= 4 and acronym(name) == f)
+                if short or (stem and name:find(stem, 1, true)) then
+                    -- two or three letters that mean a raid are not looked for inside names
+                    c.short = c.short or (short and #f <= 6) or nil
+                    c.inst = c.inst or {}
+                    c.inst[id] = true
+                end
+                if stem then
+                    for enc, boss in pairs(info.encounters) do
+                        if A.lower(boss):find(stem, 1, true) then c.enc = c.enc or {}; c.enc[enc] = true end
+                    end
+                end
+            end
+        end
+        if c then out[#out + 1] = c end
+    end
+    return out
+end
+local function inName(low, w, from)
+    if not from then return low:find(w, 1, true) end
+    return low:sub(1, #w) == w or low:find(" " .. w, 1, true)
+end
+-- Is the item found by every word; the second value: {[stat] = true} it has to give for that;
+-- the third: are all of them (but a level) in its name - those come first.
+local function found(list, id, name, ilvl, classID, subID, inv)
+    local low, enc, want, modes
+    local named = true
+    for i = 1, #list do
+        local c = list[i]
+        if c.lo then
+            if (ilvl or 0) < c.lo or (ilvl or 0) > c.hi then return false end
+        else
+            enc = enc == nil and (srcEnc[id] or false) or enc
+            low = low or A.lower(name)
+            -- a word for a slot or a kind counts in a name only from the start of a word
+            local from = (c.inv or c.sub) and true or false
+            local said = not c.short and (inName(low, c[1], from) or (c[2] and inName(low, c[2], from)))
+            named = named and said
+            local hit = said or (c.inv and c.inv[inv]) or (c.sub and c.sub[(classID or 0) * 100 + (subID or 0)] and (classID ~= 4 or ARMOR_SLOT[inv]))
+                or (enc and ((c.enc and c.enc[enc]) or (c.inst and c.inst[encInstance[enc]])))
+                or (c.key and items.isKeystone(id, name, inv))
+            if not hit and c.mask and enc then
+                local info = items.instances[encInstance[enc]]
+                local d = srcDiff[id]
+                if info and info.raid then
+                    -- "10 гер": both words mean one and the same difficulty
+                    modes = band(modes or diffMask(id), c.mask)
+                    hit = modes ~= 0
+                else hit = info and ((d == 1 and c.mask == 3) or (d == 2 and c.mask == 12)) end
+            end
+            if not hit then
+                if not c.stat then return false end
+                want = want or {}
+                want[c.stat] = true
+            end
+        end
+    end
+    return true, want, named and true or false
+end
+
 ---------------------------------------------------------------- the lists
 -- The filters, made ready once for a whole list.
 -- opt: {armor = {[subclass] = true} or nil, any = true for the gear of every class, text,
 --   tiers = {["4.3"] = true} or nil, instance = id or "none", encounter = id, diff = id,
---   stats = {[stat] = true} or nil, wish = items.wishlist() or nil,
+--   stats = {[stat] = true} or nil, wish = items.wishlist() or nil, lo, hi = the item levels from and to (nil: any),
 --   ownSets = true to leave out what is for other classes only (tier and PvP set pieces),
 --   keep = {[id] = true} never left out, held = true to name what is not out, heldOther = the
 --   same for the other slots (a search alone does not: there would be every keystone level)}
@@ -1930,10 +2202,13 @@ end
 local function prepare(opt)
     local named, rest = items.tierQuery(opt.text)
     local inst, diff = opt.instance, opt.diff
+    -- a number of three digits is an item level, a longer one an item's id
+    local textId = not named and opt.text and tonumber(opt.text) or nil
+    if textId and textId < 1000 then textId = nil end
     -- the difficulty is a raid's: loot from outside the journal has none, so with that source the filter is off
     if inst == "none" then diff = nil end
     return {class = A.class(), armor = opt.armor, any = opt.any, tiers = named or opt.tiers,
-        words = opt.text and A.searchWords(rest or "") or nil, textId = not named and opt.text and tonumber(opt.text) or nil,
+        words = opt.text and compile(A.searchWords(rest or "")) or nil, textId = textId, lo = opt.lo, hi = opt.hi,
         inst = inst, enc = opt.encounter, diff = diff, bit = diff and diff >= 1 and diff <= 4 and lshift(1, diff - 1) or nil,
         want = opt.stats and next(opt.stats) and opt.stats or nil, wl = opt.wish, ownSets = opt.ownSets, keep = opt.keep,
         held = opt.held or named ~= nil or opt.tiers ~= nil, heldOther = opt.heldOther or named ~= nil or opt.tiers ~= nil, keys = A.opt("showKeys"), cap = items.progressCap(),
@@ -1941,7 +2216,8 @@ local function prepare(opt)
 end
 -- One item under the filters (x) for the slot it would go to. nil: it is not for this list;
 -- else a word, its level and quality:
---   "ok" - and: is it wished, by its id, are its classes still to be asked for
+--   "ok" - and: is it wished, by its id, are its classes still to be asked for, is it found
+--     by its name alone
 --   "later" - not out on this realm yet - and: is it to be listed all the same
 --   "key" - a keystone item, and those are switched off
 --   "other" - another class's set piece
@@ -1959,6 +2235,7 @@ local function judge(x, id, inv, slot, ask)
         return "ok", ilvl, q
     end
     if not items.usable(classID, subID, inv, slot, x.class, x.armor, x.any) then return nil end
+    if (x.lo and (ilvl or 0) < x.lo) or (x.hi and (ilvl or 0) > x.hi) then return nil end
     if x.tiers then
         local step = items.tierOf(id)
         if not step or not x.tiers[step.key] then return nil end
@@ -1976,7 +2253,16 @@ local function judge(x, id, inv, slot, ask)
         local info = enc and items.instances[encInstance[enc]]
         if not (info and info.raid and (srcDiff[id] == x.diff or (x.bit and band(diffMask(id), x.bit) ~= 0))) then return nil end
     end
-    if x.words and not A.searchHit(x.words, name) then return nil end
+    local want, named = x.want, nil
+    if x.words then
+        local ok, need, said = found(x.words, id, name, ilvl, classID, subID, inv)
+        if not ok then return nil end
+        named = said
+        if need then
+            for k in pairs(want or {}) do need[k] = true end
+            want = need
+        end
+    end
     local wish, exact
     if x.wl then wish, exact = items.wishOf(id, name, x.wl) end
     -- switched off: only counted, so that a list can say what it leaves out
@@ -1986,24 +2272,24 @@ local function judge(x, id, inv, slot, ask)
     if not exact and not legendOut(id, q, ilvl, x.cap) and isFuture(id, ilvl, inv ~= 4 and inv ~= 19 and x.cap or nil, name, inv) then
         if off then return nil end
         local show = x.held and not (x.ownSets and items.classFits(id, x.class, true) == false)
-        if show and x.want then
+        if show and want then
             -- a stat filter goes by the stats known by now: nothing is asked for
             local st = items.loaded(id) and items.statsOf(id)
-            show = st and givesAll(st, x.want)
+            show = st and givesAll(st, want)
         end
         return "later", ilvl, q, show and true or false
     end
     if off then return "key", ilvl, q end
     -- A piece of another class's set (tier, PvP) the class cannot put on: left out unless
     -- asked for; a wish and the items kept stay. One whose data is not in yet stays listed
-    -- meanwhile (with the stat filter it waits for its data there anyway).
+    -- meanwhile.
     local unread
     if x.ownSets and not wish and not (x.keep and x.keep[id]) then
         local fit, never = items.classFits(id, x.class, true)
         if fit == false then return "other", ilvl, q end
-        unread = fit == nil and not never and not x.want
+        unread = fit == nil and not never
     end
-    if x.want then
+    if want then
         local st, never
         if ask == false and not items.loaded(id) then st, never = nil, hasFailed(id)
         else st, never = items.statsOf(id) end
@@ -2011,23 +2297,42 @@ local function judge(x, id, inv, slot, ask)
             if never then return nil end
             return "wait", ilvl, q
         end
-        if not givesAll(st, x.want) then return nil end
+        if not givesAll(st, want) then return nil end
     end
-    return "ok", ilvl, q, wish and true or false, exact and true or false, unread
+    return "ok", ilvl, q, wish and true or false, exact and true or false, unread, named
 end
--- wished first, then the level, the quality, the newest: {id, level, quality, 0 = wished or 1}
+-- wished first, then what the search finds by the name, the level, the quality, the newest:
+-- {id, level, quality, 0 = wished or 1, true = by the name}
 local function byWorth(a, b)
     if a[4] ~= b[4] then return a[4] < b[4] end
+    if a[5] ~= b[5] then return a[5] == true end
     if a[2] ~= b[2] then return a[2] > b[2] end
     if a[3] ~= b[3] then return a[3] > b[3] end
     return a[1] > b[1]
 end
 
+-- An id typed in that the lists do not hold (they keep epics of item level 200+ with a name
+-- in this language): the item itself is asked of the game. def: the slot it is looked up for,
+-- nil for any. {id, state = "outside" (it can be listed, with why), "slot" (it is for another
+-- slot: inv says which, nil: it is not worn at all), "keys", "loading", "unknown"}
+function items.lookup(id, def)
+    local name, q, ilvl, _, _, inv = items.info(id)
+    if name then
+        if not (inv and HOME[inv]) then return {id = id, state = "slot", name = name} end
+        if not A.opt("showKeys") and items.isKeystone(id, name, inv) then return {id = id, state = "keys", name = name} end
+        if def and not def.accept[inv] then return {id = id, state = "slot", name = name, inv = inv} end
+        return {id = id, state = "outside", name = name, quality = q, ilvl = ilvl}
+    end
+    if not hasFailed(id) then items.request(id, true) end
+    return {id = id, state = hasFailed(id) and "unknown" or "loading"}
+end
+
 -- Item ids for a slot, how many more would pass but are not out yet on this realm, how
--- many wait for their data (the stat filter, the classes not read yet), the wishes among
+-- many wait for their data (the stat filter), the wishes among
 -- them ({[id] = exact}), and how many are left out as other classes' set pieces.
--- After the note: the ids not out yet that pass the other filters (when asked for), and how
--- many keystone items the lists hold back only because they are switched off.
+-- (the note: items.lookup.) After it: the ids not out yet that pass the other filters (when asked for), and how
+-- many keystone items the lists hold back only because they are switched off, and
+-- {[id] = true} of those whose classes are not known (items.learnClasses), nil for none.
 -- The ArimLoot wishes come first; a wished item itself (not its other difficulty) is
 -- listed even before it is out on this realm.
 function items.candidates(slot, opt)
@@ -2039,18 +2344,17 @@ function items.candidates(slot, opt)
     local later, waiting, others, keyed = 0, 0, 0, 0
     for _, inv in ipairs(def.inv) do
         for _, id in ipairs(index[inv] or {}) do
-            local what, ilvl, q, a, b, c = judge(x, id, inv, slot)
+            local what, ilvl, q, a, b, c, d = judge(x, id, inv, slot)
             if what == "ok" then
                 if a then wished[id] = b end
-                found[#found + 1] = {id, ilvl or 0, q or 0, a and 0 or 1}
+                found[#found + 1] = {id, ilvl or 0, q or 0, a and 0 or 1, d or false}
                 if c then
-                    waiting = waiting + 1
                     ask = ask or {}
                     ask[id] = true
                 end
             elseif what == "later" then
                 later = later + 1
-                if a then held[#held + 1] = {id, ilvl or 0, q or 0, 0} end
+                if a then held[#held + 1] = {id, ilvl or 0, q or 0, 0, false} end
             elseif what == "key" then keyed = keyed + 1
             elseif what == "other" then others = others + 1
             elseif what == "wait" then waiting = waiting + 1 end
@@ -2061,49 +2365,29 @@ function items.candidates(slot, opt)
     local out = {}
     for i = 1, #found do out[i] = found[i][1] end
     for i = 1, #held do held[i] = held[i][1] end
-    -- the classes of the items not read yet: the top of the list first
-    if ask then for i = 1, #out do if ask[out[i]] then items.requestLater(out[i]) end end end
-    -- An id typed in that the lists do not hold (they keep epics of item level 200+ with
-    -- a name in this language): the item itself is asked of the game. note says what came
-    -- of it: {id, state = "outside" (listed now, with why), "slot" (it is for another slot:
-    -- inv says which, nil: it is not worn at all), "keys", "loading", "unknown"}
     local note
-    local textId = x.textId
-    if textId and not out[1] and textId > 0 then
-        local name, q, ilvl, classID, _, inv = items.info(textId)
-        if name and inv and HOME[inv] then
-            if not x.keys and items.isKeystone(textId, name, inv) then
-                note = {id = textId, state = "keys", name = name}
-            elseif def.accept[inv] then
-                out[1] = textId
-                note = {id = textId, state = "outside", name = name, quality = q, ilvl = ilvl}
-            else
-                note = {id = textId, state = "slot", name = name, inv = inv}
-            end
-        elseif name then
-            note = {id = textId, state = "slot", name = name}
-        elseif hasFailed(textId) then
-            note = {id = textId, state = "unknown"}
-        else
-            items.request(textId)
-            note = {id = textId, state = hasFailed(textId) and "unknown" or "loading"}
-        end
+    if x.textId and not out[1] then
+        note = items.lookup(x.textId, def)
+        if note.state == "outside" then out[1] = x.textId end
     end
-    return out, later, waiting, wished, others, note, held, keyed
+    return out, later, waiting, wished, others, note, held, keyed, ask
 end
 
 -- The same filters over all the other slots: what the list shows after the slot's own items.
+-- slot nil: over every slot (the search of all gear); opt.only: over that one slot.
 -- It reads the whole index, so it goes in steps. Returns the result, filled as it goes, and
 -- the step: call it until it says true.
 --   {groups = {{slot = the slot they go to, ids = {...}}, ...} in the order of the doll,
 --    n = how many items, held = {[id] = true} the ones not out yet (at the end of their
---    group), later = how many of them are only counted, ask = {[id] = true} those whose classes are not read, unread = {ids} those left
---    out because the stat filter does not know their stats: the server is not asked for them}
+--    group), later = how many of them are only counted, keyed = how many are left out as
+--    keystone items, ask = {[id] = true} those whose classes are not read, unread = {ids}
+--    those left out because the stat filter does not know their stats: the server is not
+--    asked for them}
 local LAST_SLOTS = {[4] = true, [19] = true}
 function items.otherSlots(slot, opt)
-    local res = {groups = {}, n = 0, later = 0, held = {}, ask = {}, unread = {}}
-    local def, from = A.slotDef[slot], index
-    if not def or not from then return res, function() return true end end
+    local res = {groups = {}, n = 0, later = 0, keyed = 0, held = {}, ask = {}, unread = {}}
+    local def, from, only = A.slotDef[slot or 0], index, opt and opt.only
+    if (slot and not def) or not from then return res, function() return true end end
     local x = prepare(opt or {})
     -- (asked to name them always, so that only what passes every filter is counted)
     local show = x.heldOther
@@ -2113,7 +2397,8 @@ function items.otherSlots(slot, opt)
     local types, bySlot = {}, {}
     for inv in pairs(from) do
         local home = HOME[inv]
-        if home and home ~= slot and not (def.accept[inv] and inv ~= 13 and inv ~= 17) then types[#types + 1] = inv end
+        if home and home ~= slot and (not only or home == only)
+            and not (def and def.accept[inv] and inv ~= 13 and inv ~= 17) then types[#types + 1] = inv end
     end
     local waiting, at, i, sorting = {}, 1, 0, nil
     local function step()
@@ -2143,11 +2428,13 @@ function items.otherSlots(slot, opt)
         for _ = 1, 40 do
             local inv = types[at]
             if not inv then
-                -- the doll's order, shirts and tabards last
-                for pass = 1, 2 do
+                -- the doll's order; the slots the search names first, shirts and tabards last
+                local named = {}
+                for _, c in ipairs(x.words or {}) do for v in pairs(c.inv or {}) do if HOME[v] then named[HOME[v]] = true end end end
+                for pass = 1, 3 do
                     for _, d in ipairs(A.SLOTS) do
                         local g = bySlot[d.slot]
-                        if g and (LAST_SLOTS[d.slot] or false) == (pass == 2) then res.groups[#res.groups + 1] = g end
+                        if g and (named[d.slot] and 1 or LAST_SLOTS[d.slot] and 3 or 2) == pass then res.groups[#res.groups + 1] = g end
                     end
                 end
                 sorting = 1
@@ -2159,19 +2446,20 @@ function items.otherSlots(slot, opt)
             else
                 local home = HOME[inv]
                 local mine = false
-                if def.accept[inv] then
+                if def and def.accept[inv] then
                     local _, _, _, classID, subID = items.info(id)
                     mine = items.usable(classID, subID, inv, slot, x.class, x.armor, x.any)
                 end
                 if not mine then
-                    local what, ilvl, q, a, _, c = judge(x, id, inv, home, false)
+                    local what, ilvl, q, a, _, c, d = judge(x, id, inv, home, false)
                     if what == "later" and a and not show then res.later = res.later + 1
                     elseif what == "ok" or (what == "later" and a) then
                         local g = bySlot[home]
                         if not g then g = {slot = home, list = {}, late = {}}; bySlot[home] = g end
                         local t = what == "ok" and g.list or g.late
-                        t[#t + 1] = {id, ilvl or 0, q or 0, what == "ok" and a and 0 or 1}
+                        t[#t + 1] = {id, ilvl or 0, q or 0, what == "ok" and a and 0 or 1, what == "ok" and d or false}
                         if what == "ok" and c then res.ask[id] = true end
+                    elseif what == "key" then res.keyed = res.keyed + 1
                     elseif what == "wait" then
                         local t = waiting[ilvl or 0]
                         if not t then t = {}; waiting[ilvl or 0] = t end
@@ -2186,7 +2474,7 @@ function items.otherSlots(slot, opt)
     if x.textId then
         local name, q, ilvl, _, _, inv = items.info(x.textId)
         local home = name and HOME[inv or 0]
-        if home and not def.accept[inv] and (x.keys or not items.isKeystone(x.textId, name, inv)) then
+        if home and not (def and def.accept[inv]) and (x.keys or not items.isKeystone(x.textId, name, inv)) then
             res.groups[1] = {slot = home, ids = {x.textId}}
             res.n = 1
             if items.releaseText(x.textId) then res.held[x.textId] = true end
@@ -2209,7 +2497,7 @@ function items.clearCaches()
     gemCache, gemItemCache, itemSet = {}, {}, nil
     uniqueByEnch = nil
     realmVersion, kindLevel, loadedKinds, wornKind = {}, nil, nil, {}
-    itemClasses, tierIndex = {}, nil
+    itemClasses, tierIndex, classNames, freeNames = {}, nil, nil, {}
     -- what failed to load may be asked for again
     failed, noStatsAt = {}, {}
 end
